@@ -228,7 +228,7 @@ model = "gpt-6-luna"
 
 [model_providers.huabot]
 name = "Huabot API"
-base_url = "https://huabot.com/v1"
+base_url = "https://api.huabot.com/v1"
 wire_api = "responses"
 env_key = "OPENAI_API_KEY"
 supports_websockets = false
@@ -257,7 +257,7 @@ rename it to `OPENAI_API_KEY` in deployments and caller workloads.
 `OPENAI_BASE_URL` selects the model API endpoint for generation and resume.
 A non-empty request `environment.OPENAI_BASE_URL` takes precedence over the
 worker environment variable; blank or omitted values fall back to the worker
-value, then to `https://huabot.com/v1`. The effective URL is passed to skill
+value, then to `https://api.huabot.com/v1`. The effective URL is passed to skill
 processes and written as the Docker Codex provider's `base_url` before each run.
 The TOML example above shows the default URL. File uploads continue to use
 `SKILL2API_UPLOAD_BASE_URL` and require `environment.OPENAI_API_KEY` in the

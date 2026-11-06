@@ -938,11 +938,11 @@ func TestCodexProviderEnvironment(t *testing.T) {
 	for _, tc := range []struct {
 		name, workerURL, requestURL, want string
 	}{
-		{"default", "", "", "https://huabot.com/v1"},
+		{"default", "", "", "https://api.huabot.com/v1"},
 		{"worker", "https://worker.example/v1", "", "https://worker.example/v1"},
 		{"request", "https://worker.example/v1", "https://request.example/v1", "https://request.example/v1"},
 		{"blank request", "https://worker.example/v1", "  ", "https://worker.example/v1"},
-		{"blank worker", "  ", "", "https://huabot.com/v1"},
+		{"blank worker", "  ", "", "https://api.huabot.com/v1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("OPENAI_BASE_URL", tc.workerURL)

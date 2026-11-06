@@ -268,7 +268,7 @@ func codexRequestEnvironment(c config, values map[string]string) map[string]stri
 		baseURL = strings.TrimSpace(os.Getenv("OPENAI_BASE_URL"))
 	}
 	if baseURL == "" {
-		baseURL = "https://huabot.com/v1"
+		baseURL = "https://api.huabot.com/v1"
 	}
 	merged["OPENAI_BASE_URL"] = baseURL
 	return merged
@@ -305,7 +305,7 @@ func prepareDockerCodexHome(home, baseURL string) error {
 	if err != nil {
 		return fmt.Errorf("encode provider URL: %w", err)
 	}
-	providerConfig := strings.Replace(dockerCodexConfig, `base_url = "https://huabot.com/v1"`, "base_url = "+string(quotedURL), 1)
+	providerConfig := strings.Replace(dockerCodexConfig, `base_url = "https://api.huabot.com/v1"`, "base_url = "+string(quotedURL), 1)
 	if err := os.WriteFile(configPath, []byte(providerConfig), 0600); err != nil {
 		return fmt.Errorf("write Codex config: %w", err)
 	}

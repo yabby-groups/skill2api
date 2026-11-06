@@ -35,7 +35,7 @@ model = "gpt-6-luna"
 
 [model_providers.huabot]
 name = "Huabot API"
-base_url = "https://huabot.com/v1"
+base_url = "https://api.huabot.com/v1"
 wire_api = "responses"
 env_key = "OPENAI_API_KEY"
 supports_websockets = false
