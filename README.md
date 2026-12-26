@@ -1,10 +1,178 @@
 # Skill2API Usage
 
-Skill2API runs Codex skills as asynchronous Periodic jobs. Submit a job, poll
-`skill2api_status`, and resume the saved Codex session when the skill needs a
-user decision.
+Skill2API runs asynchronous Codex skills in one Go process. It provides a native
+HTTP API and the existing Periodic worker. Each transport calls the shared
+task service directly. Use one process per output root.
 
-## Prerequisites
+## Start HTTP
+
+Build with Go 1.25.4 or newer. Install a Codex CLI supporting `exec --json`
+and `exec resume`, configure provider authentication for the worker, and install
+at least one `skills/<name>/SKILL.md`. The example assumes a local authenticated
+Codex setup. The worker assigns a dedicated HOME to each task. An explicitly
+inherited CODEX_HOME overrides that separation for native Codex sessions.
+Prefer a service account with an appropriate provider configuration. For
+untrusted workloads use the Docker runner with restricted network access and
+a dedicated output volume. The native Codex workspace-write sandbox limits
+writes and permits reading host files.
+
+```bash
+go build -o skill2api .
+export SKILL2API_MODE=http
+export SKILL2API_OUTPUT_ROOT="$PWD/output"
+export SKILL2API_SKILLS_DIR="$PWD/skills"
+export SKILL2API_HTTP_ADDR=127.0.0.1:8080
+# Supply SKILL2API_HTTP_API_KEY through your secret manager for remote access.
+# For a trusted, local, logged-in CLI only, you can explicitly share its home.
+# export CODEX_HOME="$HOME/.codex"
+./skill2api
+```
+
+| Variable | Behavior |
+| --- | --- |
+| `SKILL2API_MODE` | `periodic` by default. `http` skips Periodic, RSA, node ID and temporary delivery configuration. `both` starts the worker independently, with HTTP available during connection retries. Invalid Periodic configuration disables that worker in `both`. |
+| `SKILL2API_HTTP_ADDR` | Default `127.0.0.1:8080`. A non-loopback listener requires a key. |
+| `SKILL2API_HTTP_API_KEY` | When set, all routes require `Authorization: Bearer <key>`. Without it only direct local clients without Origin are accepted. Set a key behind a proxy and terminate TLS before exposing the service externally. One key grants access to all HTTP tasks. |
+| `SKILL2API_FETCH_ALLOWED_ORIGINS` | Comma-separated exact internal origins such as `https://files.internal:8443,http://127.0.0.1:9001`. Empty by default. No paths, wildcards or credentials. |
+| `SKILL2API_RETENTION_SECONDS` | HTTP terminal tasks default to 86400 seconds. Draft, interrupted and waiting tasks get at least seven days since their last update. Startup and periodic sweeps skip execution and transfers. |
+| `SKILL2API_CODEX_TIMEOUT_SECONDS` | Per turn, default 21600. Set 0 to disable the fixed timeout. No token budget or required usage summary. |
+
+The existing Codex, Docker and skill settings apply to both transports.
+The service allows eight concurrent executions and eight concurrent transfers.
+A business system should archive originals and final results before expiry.
+Use separate request IDs across transports. HTTP only exposes HTTP-created
+tasks. It never calls the Periodic file functions or temporary upload service.
+
+## HTTP examples
+
+Run these in Bash. Supply the same key as the server if configured. Replace
+`demo` with an installed skill listed by the second command. JSON results use
+`{"data":...}`, errors use `{"error":{"code":409,"message":"..."}}`.
+An accepted request (202) can still fail during execution. JSON requests are
+limited to 2 MiB. Upload large inputs separately.
+
+```bash
+base=http://127.0.0.1:8080
+auth=()
+if [[ -n "${SKILL2API_HTTP_API_KEY:-}" ]]; then
+  auth=(-H "Authorization: Bearer $SKILL2API_HTTP_API_KEY")
+fi
+api() { curl -sS "${auth[@]}" "$@"; }
+api "$base/health"
+api "$base/v1/skills"
+api "$base/v1/tasks" --json '{"request_id":"job-1","skill_name":"demo","prompt":"Read the inputs and save outputs/summary.csv","auto_start":false}'
+task="$base/v1/tasks/job-1"
+api "$task/files" -F 'files=@报价表.xlsx' -F 'files=@notes.txt'
+api "$task/messages" --json '{"instruction":"Include a column for source file."}'
+api -X POST "$task/start"
+api "$base/v1/tasks"
+api "$task"
+# No input files required. The optional model is passed to Codex.
+api "$base/v1/tasks" --json '{"request_id":"job-2","skill_name":"demo","prompt":"Write a greeting in outputs/hello.txt","auto_start":true}'
+```
+
+`request_id`, `skill_name` and `prompt` are required. `model` is optional.
+`auto_start` defaults to false. A duplicate ID returns 409. A draft stays
+`created` until started. Requests transition through `queued`, `running`,
+then `waiting_for_input`, `succeeded`, `failed`, `interrupted` or `terminated`.
+Read `transferring`, `transfer_error` and `messages` on the task itself.
+
+### Direct URL inputs and HTTP downloads
+
+```bash
+api "$base/v1/tasks" --json '{"request_id":"job-3","skill_name":"demo","prompt":"Summarize the input","files":[{"url":"https://example.com/quote.xlsx","name":"报价表.xlsx"}],"auto_start":true}'
+# Add inputs to an idle task, including after failure or completion.
+api "$task/files/fetch" --json '{"files":[{"url":"https://example.com/more.xlsx","name":"more.xlsx"}]}'
+api "$task/files"
+api "$task/files/outputs/summary.csv" -o summary.csv
+api -I "$task/files/outputs/summary.csv"
+api -r 0-127 "$task/files/outputs/summary.csv"
+api -C - "$task/files/outputs/summary.csv" -o summary.csv
+api "$base/v1/tasks/job-2/files/outputs/hello.txt?inline=1"
+```
+
+Use valid HTTP(S) GET URLs, including signed query parameters. Downloads run
+asynchronously with a six-hour transfer batch timeout and at most five redirects.
+Every hop checks DNS results and connects directly to a validated IP. Private
+and loopback targets require explicit authorization. Link-local and cloud
+metadata targets remain blocked. URLs are held in memory during transfer.
+Avoid putting signed URLs in prompts, filenames or shell history.
+Creation with files and auto-start queues execution only after all inputs
+arrive. A failed fetch leaves the task idle. Check `transfer_error`, retry
+missing inputs and start explicitly. The fetch endpoint never starts a turn.
+
+Multipart uploads and remote inputs stream to disk, up to and including
+1 GiB per file. Use plain filenames, including UTF-8 Chinese names. Finalized
+files appear under `inputs/` without overwriting earlier files. A failed
+batch keeps completed files. Oversize uploads return 413 and insufficient disk
+space returns 507. Wait for transfers to finish before starting or resuming.
+Codex uses `<root>/<id>/workspace` (Docker `/workspace`), with `outputs/`
+for results and `work/` for intermediate files. Existing skills can still
+write in the workspace root. Input contents stay on disk.
+
+The file list includes `name`, `path`, `size`, MIME `type`, `modified_at` and a
+URL-escaped relative `download_url`. Append that URL to `$base` and authenticate
+as usual. GET and HEAD support byte ranges. Downloads stream arbitrary regular
+artifacts, including spreadsheets, archives and media. Safe text, JSON, image
+and video formats permit `?inline=1`. Hidden files, private service files,
+credentials, logs and links are excluded. Keep secrets out of all artifacts.
+Files are visible during execution. Skills should rename completed writes
+atomically to avoid exposing partial results.
+
+### Live output and interaction
+
+```bash
+api -N "$task/events"
+# After disconnecting, use the last received id in place of 123.
+api -N -H 'Last-Event-ID: 123' "$task/events"
+api "$task/logs"
+api "$task/resume" --json '{"answer":"Yes"}'
+api "$task/messages" --json '{"instruction":"Also write outputs/summary.json"}'
+api -X POST "$task/terminate"
+api "$task/resume" --json '{"instruction":"Continue from the previous files."}'
+api "$task/start" --json '{"restart":true,"instruction":"Use the existing partial results."}'
+api -X DELETE "$task"
+```
+
+Use only the action appropriate to the current state. SSE streams remain open
+across turns. Each event has an increasing, non-contiguous integer ID, type,
+UTC time and data. The following illustrates the wire format.
+
+```text
+id: 123
+event: output
+data: {"id":123,"type":"output","at":"2026-01-01T00:00:00Z","data":{"text":"Reading the inputs."}}
+
+```
+
+Clients independently replay events after their last ID. A comment heartbeat
+runs every 15 seconds. Disconnecting leaves the task running. Disable reverse
+proxy buffering. `logs` streams the same sanitized journal as NDJSON even in
+debug mode. Codex publishes completed public message items, tool types and
+phases, file changes and turn progress. No token-by-token output is assumed.
+Transfer progress gives actual bytes with total -1 for unknown length.
+Oversized individual diagnostic lines over 8 MiB may be omitted. Display
+limits never set a task budget.
+
+- Submit an `answer` during `waiting_for_input`. The same two-line Codex
+  marker documented below applies. Answers and instructions are exclusive.
+- Send `instruction` through `messages` before start or while running.
+  The CLI cannot inject into an active turn. A receipt emits
+  `message_received` and `message_pending`. Pending instructions join the next
+  turn after success or accompany the next answer. `message_applied` means
+  that turn returned successfully, including a new clarification. A failed
+  or terminated turn marks messages `message_failed`. Verify results separately.
+- After success use `messages` or `resume` with an instruction. Failed,
+  interrupted or terminated tasks with a saved session also support resume.
+  A missing session gives 409. If restoration fails, explicitly start with
+  `restart:true` to use the original prompt and existing files in a new
+  session. Prior files and logs persist. This does not replay failed messages.
+- Concurrent execution and transfers on the same task conflict. Use DELETE
+  only for idle tasks. It permanently removes the task, private per-task
+  session and artifacts. Server restart recovers abandoned attempts as
+  interrupted with a session, otherwise failed. Re-submit interrupted URLs.
+
+## Periodic prerequisites
 
 - The Periodic service is running.
 - Each worker requires a unique, safe `SKILL2API_NODE_ID`. It registers the
@@ -77,9 +245,9 @@ job name. The normal states are:
 | --- | --- |
 | `queued` | The job was created and is waiting to run. |
 | `running` | Codex is executing the skill. |
-| `interrupted` | Worker restarted or Docker execution ended before Codex emitted its completion summary; when a session was saved, it can be resumed. |
+| `interrupted` | Worker restarted or a turn timed out with a saved session; when a session was saved, it can be resumed. |
 | `waiting_for_input` | The skill asked a question and is waiting for an answer. |
-| `succeeded` | The task completed and Codex emitted its token-usage completion summary; `files` lists files by modification time, oldest first. |
+| `succeeded` | The task completed successfully; `files` lists files by modification time, oldest first. |
 | `failed` | Execution failed; inspect `error`, `stdout`, and `stderr`. |
 | `terminated` | The task was stopped by an explicit terminate request. |
 | `not_found` | No job exists for the requested ID. |
@@ -259,7 +427,7 @@ A non-empty request `environment.OPENAI_BASE_URL` takes precedence over the
 worker environment variable; blank or omitted values fall back to the worker
 value, then to `https://api.huabot.com/v1`. The effective URL is passed to skill
 processes and written as the Docker Codex provider's `base_url` before each run.
-The TOML example above shows the default URL. File uploads continue to use
+The TOML example above shows the default URL. Periodic temporary deliveries use
 `SKILL2API_UPLOAD_BASE_URL` and require `environment.OPENAI_API_KEY` in the
 upload request.
 
@@ -268,7 +436,7 @@ upload request.
 `SKILL2API_CODEX_TIMEOUT_SECONDS` bounds each Codex execution, including an
 execution resumed after an interactive prompt. It defaults to 21600 seconds
 (6 hours), which accommodates long-running video-generation skills. Set it to
-a larger positive number when a deployment needs a longer limit.
+a larger positive number for a longer limit or 0 to disable the fixed timeout.
 
 Set `SKILL2API_DEBUG=true` to disable privacy redaction in worker-managed Codex
 logs and status log tails. It is read when the worker starts and defaults to

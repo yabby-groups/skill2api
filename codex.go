@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -34,40 +35,6 @@ func parseInputRequest(stdout string) (inputRequest, bool, error) {
 		return inputRequest{}, true, errors.New("input request question is empty")
 	}
 	return request, true, nil
-}
-
-func hasTokenUsageSummary(output string) bool {
-	lines := strings.Split(strings.TrimRight(output, "\r\n"), "\n")
-	end := len(lines)
-	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
-		end--
-	}
-	if end < 2 || !strings.Contains(strings.ToLower(strings.TrimSpace(lines[end-2])), "tokens used") {
-		return false
-	}
-	for _, field := range strings.Fields(strings.TrimSpace(lines[end-1])) {
-		if !numericTokenField(field) {
-			return false
-		}
-	}
-	return strings.TrimSpace(lines[end-1]) != ""
-}
-
-func numericTokenField(value string) bool {
-	value = strings.Trim(value, ",")
-	if value == "" {
-		return false
-	}
-	for _, r := range value {
-		if r != ',' && (r < '0' || r > '9') {
-			return false
-		}
-	}
-	return true
-}
-
-func interruptedDockerExecution(c config, sessionID, stderr string) bool {
-	return c.CodexDocker && sessionID != "" && !hasTokenUsageSummary(stderr)
 }
 
 func inputRequestFromLog(outputDir string) (inputRequest, bool, error) {
@@ -166,6 +133,9 @@ func runCodexResume(ctx context.Context, c config, req taskStatus, answer, instr
 	redactions := append(redactionLines(answer), redactionLines(instruction)...)
 	redactions = append(redactions, environmentRedactions(environment)...)
 	stdout, stderr, _, err := runCodexCommandSkills(ctx, c, req.RequestID, req.OutputDir, names, true, environment, redactions, nil, codexExecArgs(c, req.Model, req.OutputDir, []string{"resume", req.SessionID, prompt}))
+	if err == nil && c.stream != nil && c.stream.threadID != "" && c.stream.threadID != req.SessionID {
+		return stdout, stderr, errSession
+	}
 	return stdout, stderr, err
 }
 
@@ -175,7 +145,13 @@ func runCodexCommand(ctx context.Context, c config, requestID, outputDir string,
 
 func runCodexCommandSkills(ctx context.Context, c config, requestID, outputDir string, names []string, appendLogs bool, environment map[string]string, redactions []string, onSessionID func(string), args []string) (string, string, string, error) {
 	workspace := workspaceFor(outputDir)
-	stdoutOffset, stderrOffset, err := outputLogOffsets(workspace.hostPath)
+	resuming := appendLogs
+	dir := workspace.hostPath
+	if c.logDir != "" {
+		dir = c.logDir
+		appendLogs = true
+	}
+	stdoutOffset, stderrOffset, err := outputLogOffsets(dir)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -185,9 +161,15 @@ func runCodexCommandSkills(ctx context.Context, c config, requestID, outputDir s
 	if !appendLogs {
 		stdoutOffset, stderrOffset = 0, 0
 	}
-	stdoutLog, stderrLog, err := openOutputLogs(workspace.hostPath, appendLogs)
+	stdoutLog, stderrLog, err := openOutputLogs(dir, appendLogs)
 	if err != nil {
 		return "", "", "", err
+	}
+	var stdin string
+	if c.stream != nil {
+		c.stream.secrets = append(c.stream.secrets, environmentRedactions(environment)...)
+		stdin = args[len(args)-1]
+		args[len(args)-1] = "-"
 	}
 	cmd, executable, err := newCodexCommandSkills(ctx, c, requestID, workspace.hostPath, names, environment, args)
 	if err != nil {
@@ -197,7 +179,7 @@ func runCodexCommandSkills(ctx context.Context, c config, requestID, outputDir s
 	}
 	log.Printf("event=skill2api_codex_start output_dir=%s codex_bin=%s timeout=%s", workspace.hostPath, executable, c.Timeout)
 	phase := "execute"
-	if appendLogs {
+	if resuming {
 		phase = "resume"
 	}
 	if _, err := fmt.Fprintf(stdoutLog, "\n==================== SKILL2API STDOUT | %s | %s ====================\n", phase, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
@@ -205,13 +187,28 @@ func runCodexCommandSkills(ctx context.Context, c config, requestID, outputDir s
 		_ = stderrLog.Close()
 		return "", "", "", fmt.Errorf("write %s separator: %w", stdoutLogName, err)
 	}
-	stdoutWriter := &redactingLogWriter{file: stdoutLog, redactions: redactions, redact: !c.Debug}
-	stderrWriter := &redactingLogWriter{file: stderrLog, redactions: redactions, redact: !c.Debug, onSessionID: onSessionID}
+	if c.stream != nil {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
+	stdoutWriter := &redactingLogWriter{file: stdoutLog, stream: c.stream, stdout: true, onSessionID: onSessionID, redactions: redactions, redact: !c.Debug}
+	stderrWriter := &redactingLogWriter{file: stderrLog, stream: c.stream, redactions: redactions, redact: !c.Debug, onSessionID: onSessionID}
 	cmd.Stdout, cmd.Stderr = stdoutWriter, stderrWriter
-	err = cmd.Run()
+	err = cmd.Start()
+	if err == nil {
+		if c.stream != nil {
+			c.stream.emit("execution_started", fields{"phase": phase})
+		}
+		err = cmd.Wait()
+	}
 	closeErr := closeOutputLogs(stdoutWriter, stderrWriter)
-	stdout, stdoutErr := readOutputTailSince(filepath.Join(workspace.hostPath, stdoutLogName), stdoutOffset, c.MaxOutput)
-	stderr, stderrErr := readOutputTailSince(filepath.Join(workspace.hostPath, stderrLogName), stderrOffset, c.MaxOutput)
+	if stdoutWriter.sessionID != "" {
+		stderrWriter.sessionID = stdoutWriter.sessionID
+	}
+	stdout, stdoutErr := readOutputTailSince(filepath.Join(dir, stdoutLogName), stdoutOffset, c.MaxOutput)
+	stderr, stderrErr := readOutputTailSince(filepath.Join(dir, stderrLogName), stderrOffset, c.MaxOutput)
 	if closeErr != nil {
 		return stdout, stderr, stderrWriter.sessionID, closeErr
 	}
@@ -281,6 +278,9 @@ func codexExecArgs(c config, model, outputDir string, tail []string) []string {
 		sandbox = "danger-full-access"
 	}
 	args := []string{"exec"}
+	if c.stream != nil {
+		args = append(args, "--json")
+	}
 	if !c.CodexDocker {
 		args = append(args, "-c", "sandbox_workspace_write.network_access=true")
 	}
@@ -380,6 +380,9 @@ func newCodexCommandSkills(ctx context.Context, c config, requestID, outputDir s
 		return nil, c.CodexDockerBin, err
 	}
 	dockerArgs := []string{"run", "--rm", "--name", dockerContainerName(requestID), "--init", "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())}
+	if c.stream != nil {
+		dockerArgs = append(dockerArgs, "-i")
+	}
 	workspace := workspaceFor(outputDir)
 	dockerArgs = append(dockerArgs,
 		"--mount", "type=bind,src="+workspace.hostPath+",dst="+dockerWorkspaceDir,
@@ -440,7 +443,13 @@ func withoutProxyEnv(environ []string) []string {
 }
 
 func codexEnvironment(environ []string, overrides map[string]string, noProxy bool) []string {
-	merged := append([]string(nil), environ...)
+	var merged []string
+	for _, pair := range environ {
+		k, _, _ := strings.Cut(pair, "=")
+		if k != "SKILL2API_HTTP_API_KEY" && k != "CODEX_THREAD_ID" && k != "CODEX_SESSION_ID" {
+			merged = append(merged, pair)
+		}
+	}
 	keys := make([]string, 0, len(overrides))
 	for key := range overrides {
 		keys = append(keys, key)
@@ -496,12 +505,14 @@ func openOutputLogs(outputDir string, appendLogs bool) (*os.File, *os.File, erro
 }
 
 type redactingLogWriter struct {
-	file        *os.File
-	redactions  []string
-	redact      bool
-	pending     []byte
-	sessionID   string
-	onSessionID func(string)
+	stream           *codexStream
+	stdout, skipping bool
+	file             *os.File
+	redactions       []string
+	redact           bool
+	pending          []byte
+	sessionID        string
+	onSessionID      func(string)
 }
 
 func redactionLines(value string) []string {
@@ -516,26 +527,58 @@ func redactionLines(value string) []string {
 
 func (w *redactingLogWriter) Write(p []byte) (int, error) {
 	originalLen := len(p)
-	w.pending = append(w.pending, p...)
-	for {
-		at := bytes.IndexByte(w.pending, '\n')
-		if at < 0 {
-			break
+	for len(p) > 0 {
+		n := bytes.IndexByte(p, '\n') + 1
+		if n == 0 {
+			n = len(p)
 		}
-		if err := w.writeLine(w.pending[:at+1]); err != nil {
-			return originalLen, err
+		part := p[:n]
+		p = p[n:]
+		if len(w.pending)+len(part) > 8<<20 {
+			w.skipping = true
+			w.pending = nil
 		}
-		w.pending = w.pending[at+1:]
+		if !w.skipping {
+			w.pending = append(w.pending, part...)
+		}
+		if part[n-1] == '\n' {
+			if w.skipping {
+				w.pending = []byte("[oversized log line omitted]\n")
+			}
+			if err := w.writeLine(w.pending); err != nil {
+				return originalLen, err
+			}
+			w.pending = nil
+			w.skipping = false
+		}
 	}
 	return originalLen, nil
 }
 
+func (w *redactingLogWriter) session(id string) {
+	w.sessionID = id
+	if w.stream != nil {
+		w.stream.setSession(id)
+	}
+	if w.onSessionID != nil {
+		w.onSessionID(id)
+	}
+}
+
 func (w *redactingLogWriter) writeLine(line []byte) error {
 	text := string(line)
-	if sessionID := sessionIDFromStderr(text); sessionID != "" {
-		w.sessionID = sessionID
-		if w.onSessionID != nil {
-			w.onSessionID(sessionID)
+	if w.stdout && w.stream != nil {
+		var structured bool
+		text, structured = w.stream.stdout(line, w.session)
+		if structured && text == "" {
+			return nil
+		}
+	} else if !w.stdout {
+		if id := sessionIDFromStderr(text); id != "" && validID(id) {
+			w.session(id)
+		}
+		if w.stream != nil && strings.Contains(strings.ToLower(text), "warn") {
+			w.stream.emit("warning", fields{"message": "Codex stderr warning"})
 		}
 	}
 	if w.redact {

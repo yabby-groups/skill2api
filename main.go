@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"net/http"
 	"os"
 	"time"
 
@@ -28,6 +29,25 @@ func main() {
 		panic(err)
 	}
 	log.Printf("event=skill2api_startup result=recovered_running_requests")
+	if c.Mode == "periodic" {
+		runPeriodic(store, manager, c)
+		return
+	}
+	if c.Mode == "both" {
+		if c.periodicErr == nil {
+			go runPeriodic(store, manager, c)
+		} else {
+			log.Print("event=periodic_disabled reason=invalid_configuration")
+		}
+	}
+	svc := &service{store, manager, c}
+	go svc.sweep()
+	server := &http.Server{Addr: c.HTTPAddr, Handler: svc.routes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
+	log.Printf("event=http_listen addr=%s", c.HTTPAddr)
+	log.Fatal(server.ListenAndServe())
+}
+
+func runPeriodic(store *statusStore, manager *taskManager, c config) {
 	for {
 		worker := periodic.NewWorker(8)
 		worker.SetIOTimeout(30*time.Second, 10*time.Second)

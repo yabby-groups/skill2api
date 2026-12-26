@@ -3,16 +3,16 @@
 ## Scope
 
 These instructions apply to the standalone Go worker in
-`tools/skill2api`. It runs Codex skills as asynchronous Periodic jobs and
+`tools/skill2api`. It runs Codex skills asynchronously through native HTTP and Periodic and
 persists job state under the configured output root.
 
 ## Repository Layout
 
-- `main.go`: configuration, Periodic handlers, Codex execution, status storage,
-  validation, and recovery.
-- `main_test.go`: focused unit tests for validation, status persistence,
-  interaction parsing, configuration, and Codex process handling.
-- `README.md`: caller-facing Periodic protocol and examples.
+- `main.go`, `config.go` select and start transports in this process.
+- `handlers.go` adapts Periodic. `http.go`, `http_files.go`, `fetch.go` handle HTTP.
+- `service.go`, `store.go`, `execution.go`, `codex.go` share lifecycle and execution.
+- `stream.go` filters Codex events. `events.go` stores and serves the public journal.
+- `*_test.go` covers contracts and regression cases. Keep README examples current.
 - `skills/<name>/SKILL.md`: skills available to the worker.
 - `output/<request-id>/`: generated artifacts and `status.json`; treat these as
   runtime output, not source.
@@ -22,7 +22,7 @@ persists job state under the configured output root.
 Run these from this directory:
 
 ```bash
-gofmt -w main.go main_test.go
+gofmt -w *.go
 go test ./...
 go build ./...
 git diff --check
@@ -34,17 +34,21 @@ works end to end.
 
 ## Configuration
 
-Required environment variables:
+All modes require `SKILL2API_OUTPUT_ROOT`. Default `SKILL2API_MODE=periodic`
+preserves Periodic. In `http`, skip all Periodic and temporary delivery setup.
+In `both`, HTTP must remain available through Periodic connection failures.
+
+Periodic settings:
 
 - `PERIODIC_PORT`: Periodic endpoint.
-- `SKILL2API_OUTPUT_ROOT`: absolute root for all job directories.
+- `SKILL2API_NODE_ID` selects the node for follow-up operations.
 
 Optional settings include:
 
 - `SKILL2API_SKILLS_DIR` (defaults to `skills`)
 - `SKILL2API_CODEX_BIN` (defaults to `codex`)
 - `SKILL2API_CODEX_DOCKER_OPT_DIR` (optional host directory mounted read-only at container `/opt` in Docker mode; `/opt/bin` is added to `PATH`)
-- `SKILL2API_CODEX_TIMEOUT_SECONDS` (defaults to 21600 / 6 hours)
+- `SKILL2API_CODEX_TIMEOUT_SECONDS` (21600 seconds by default, 0 disables)
 - `SKILL2API_MAX_OUTPUT_BYTES` (defaults to 65536)
 - `SKILL2API_DEBUG` (defaults to `false`; startup-only debug logging with private data)
 - `TASK_PREFIX`
@@ -52,13 +56,54 @@ Optional settings include:
 - `PERIODIC_RSA_PRIVATE_KEY_PATH`
 - `PERIODIC_RSA_PUBLIC_KEY_PATH`
 
-RSA key paths are required unless plain mode (`RSA mode 0`) is explicitly
+Periodic RSA key paths are required unless plain mode (`RSA mode 0`) is explicitly
 selected. Do not commit credentials, private keys, `.env` files, generated
 output, or the compiled `skill2api` binary.
 
+## HTTP and shared service invariants
+
+- Use net/http in this Go process. No gateway, fake Periodic jobs, bridges,
+  external file relay, database or message broker for HTTP. Both transports
+  call the same lifecycle methods. Keep skill-specific processing in skills.
+- Bind `SKILL2API_HTTP_ADDR` to loopback by default. Require the Bearer
+  `SKILL2API_HTTP_API_KEY` for external access and authenticate every route
+  when configured. Keep keys out of subprocesses, logs and source control.
+- Preserve the documented health, skill, task, file, transfer, SSE, logs,
+  messages, resume, terminate and delete contracts. Keep status writes atomic,
+  enforce single ownership of a task and guard cancellation against stale runs.
+- Read both process streams during execution. Use real `codex exec --json`
+  events, including resume. Only publish filtered public message text, tool
+  summaries, real progress and lifecycle events. Never expose hidden reasoning,
+  raw diagnostics, secrets, signed queries or internal session IDs through HTTP,
+  even in debug mode. Keep monotonic IDs, Last-Event-ID replay, heartbeats and
+  independent readers. Client speed or disconnects must not control execution.
+- Preserve the input marker, saved session and workspace across turns.
+  Persist instructions before acknowledging them. Distinguish receipt,
+  pending, applied and failed. Apply running-task messages at turn boundaries.
+  Keep recovery with additional files, follow-up after success and explicit
+  fresh-session restart. Never require token statistics or impose token limits.
+- Keep HTTP metadata and private logs outside `workspace/{inputs,outputs,work}`.
+  Stream multipart and asynchronous HTTP GET inputs through disk staging,
+  including exactly 1 GiB per file. Clean interrupted writes. Never encode large
+  inputs in JSON or prompts. Validate each redirect and dial only checked IPs.
+  Internal services need exact `SKILL2API_FETCH_ALLOWED_ORIGINS`. Deny metadata.
+- Serve regular files directly with metadata, UTF-8 names, HEAD, Range and
+  safe preview types. Block traversal, links, other tasks and private files.
+  Preserve existing Periodic binary and temporary delivery behavior.
+- Honor `SKILL2API_RETENTION_SECONDS` without a Periodic server. Guard active
+  transfers and executions from cleanup, allow extra time for human input and
+  retain explicit idle deletion. Callers archive permanent results.
+- For changes to these contracts, update README and focused Go tests. Exercise
+  real HTTP streaming before exit, reconnect, interaction, termination, recovery,
+  direct and signed-URL input, large file boundaries, downloads and the existing
+  Periodic protocol as relevant. Report real checks separately from fixtures
+  and unverified dependencies. Keep test data, credentials and binaries out of Git.
+
 ## Periodic Contract
 
-The worker registers these functions, optionally prefixed by `TASK_PREFIX`:
+Prefix all functions with `TASK_PREFIX` when configured. All except generation
+use the suffix `:<node_id>`. Preserve file, delivery, termination and cleanup
+functions alongside the core operations below.
 
 - `skill2api_generate`: queue a new generation request.
 - `skill2api_status`: read the current status; the workload may be omitted and
@@ -74,9 +119,9 @@ The normal caller flow is:
 
 ```bash
 periodic run skill2api_generate request-1 \
-  --workload '{"request_id":"request-1","skill_name":"myna-health-check","output_dir":"/path/to/output/request-1","prompt":"Generate the requested package.","force":false}' \
+  --workload '{"request_id":"request-1","skill_name":"myna-health-check","output_dir":"request-1","prompt":"Generate the requested package.","force":false}' \
   --timeout 30
-periodic run skill2api_status request-1 --timeout 30
+periodic run skill2api_status:node-a request-1 --timeout 30
 ```
 
 Poll until `succeeded`, `failed`, or `waiting_for_input`. Do not infer a
@@ -100,11 +145,11 @@ session ID is stored privately and is never returned by `skill2api_status`.
   behavior.
 - Duplicate queued or running IDs are rejected. `force` may replace a terminal
   request but must not interrupt active work.
-- Running jobs are recovered as `failed` with `worker interrupted` after a
-  worker restart.
+- Recover running jobs with sessions as `interrupted`. Without a session
+  mark them `failed` with `worker interrupted`.
 - Keep path traversal checks and output-root containment checks intact.
-- Codex is invoked as `codex exec --sandbox workspace-write --cd <output-dir>
-  --skip-git-repo-check ...`; do not reintroduce obsolete flags such as
+- Native Codex uses `codex exec --json --sandbox workspace-write --cd
+  <output-dir> --skip-git-repo-check ...`. Preserve Docker isolation and do not reintroduce obsolete flags such as
   `--full-auto`.
 - Keep prompts and answers out of logs by default. Log lifecycle events and
   useful error context without leaking secrets.

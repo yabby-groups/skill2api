@@ -190,7 +190,7 @@ func resolveOutputDir(raw, root string) (string, error) {
 	return out, nil
 }
 func validID(s string) bool {
-	if s == "" || len(s) > 128 || s == "." || s == ".." {
+	if strings.HasPrefix(strings.ToLower(s), ".skill2api") || s == "" || len(s) > 128 || s == "." || s == ".." {
 		return false
 	}
 	for _, r := range s {
@@ -218,9 +218,21 @@ func (s *statusStore) recoverRunning() error {
 			continue
 		}
 		v, err := s.read(entry.Name())
-		if err != nil || v.Status != "running" {
+		if err != nil || v.RequestID != entry.Name() {
 			continue
 		}
+		if v.HTTP && v.Transferring {
+			clearInterruptedUploads(s.root, v)
+			v.Transferring = false
+			v.TransferError = "transfer interrupted"
+			if err := s.write(v); err != nil {
+				return err
+			}
+		}
+		if v.Status != "running" && !(v.HTTP && v.Status == "queued") {
+			continue
+		}
+		v.setPending("failed")
 		v.Error = "worker interrupted"
 		if v.SessionID != "" {
 			v.Status = "interrupted"

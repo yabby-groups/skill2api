@@ -520,16 +520,7 @@ func TestParseInputRequest(t *testing.T) {
 	}
 }
 
-func TestHasTokenUsageSummary(t *testing.T) {
-	if !hasTokenUsageSummary("finished\ntokens used\n21,712\n") {
-		t.Fatal("token usage summary was not detected")
-	}
-	if hasTokenUsageSummary("finished\n464 tokens\n") {
-		t.Fatal("incomplete token usage summary was accepted")
-	}
-}
-
-func TestDockerExecutionWithoutTokenUsageIsInterrupted(t *testing.T) {
+func TestDockerExecutionWithoutTokenUsageSucceeds(t *testing.T) {
 	c, root := testConfig(t)
 	fakeDocker := filepath.Join(root, "fake-docker")
 	if err := os.WriteFile(fakeDocker, []byte("#!/bin/sh\nprintf 'session id: docker-session-1\\n' >&2\n"), 0700); err != nil {
@@ -552,7 +543,7 @@ func TestDockerExecutionWithoutTokenUsageIsInterrupted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != "interrupted" || got.FinishedAt != "" {
+	if got.Status != "succeeded" || got.FinishedAt == "" {
 		t.Fatalf("Docker execution status = %#v", got)
 	}
 	if !containsFile(got.Files, "final.mp4") {
@@ -583,7 +574,7 @@ func TestDockerExecutionFailureWithoutTokenUsagePreservesFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != "interrupted" || got.FinishedAt != "" {
+	if got.Status != "failed" || got.FinishedAt == "" {
 		t.Fatalf("Docker execution failure status = %#v", got)
 	}
 	if !containsFile(got.Files, "final.mp4") {
@@ -666,7 +657,7 @@ func TestDockerResumeIgnoresPriorInputMarkerWhenNewRunIsSilent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != "interrupted" || got.Question != "" || got.FinishedAt != "" {
+	if got.Status != "succeeded" || got.Question != "" || got.FinishedAt == "" {
 		t.Fatalf("silent Docker resume status = %#v", got)
 	}
 	if !containsFile(got.Files, "final.mp4") {

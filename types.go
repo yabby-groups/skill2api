@@ -46,6 +46,7 @@ trust_level = "trusted"
 )
 
 type generateRequest struct {
+	createdAt   string
 	RequestID   string            `json:"request_id"`
 	SkillName   string            `json:"skill_name"`
 	OutputDir   string            `json:"output_dir"`
@@ -118,23 +119,28 @@ type cleanupResponse struct {
 }
 
 type taskStatus struct {
-	RequestID  string   `json:"request_id"`
-	Status     string   `json:"status"`
-	CreatedAt  string   `json:"created_at"`
-	StartedAt  string   `json:"started_at"`
-	FinishedAt string   `json:"finished_at"`
-	UpdatedAt  string   `json:"updated_at"`
-	SkillName  string   `json:"skill_name"`
-	Model      string   `json:"model,omitempty"`
-	OutputDir  string   `json:"output_dir"`
-	Files      []string `json:"files"`
-	Error      string   `json:"error"`
-	Stdout     string   `json:"stdout,omitempty"`
-	Stderr     string   `json:"stderr,omitempty"`
-	Phase      string   `json:"phase,omitempty"`
-	Question   string   `json:"question,omitempty"`
-	Options    []string `json:"options,omitempty"`
-	SessionID  string   `json:"session_id,omitempty"`
+	HTTP          bool          `json:"http,omitempty"`
+	Prompt        string        `json:"prompt,omitempty"`
+	Messages      []taskMessage `json:"messages,omitempty"`
+	Transferring  bool          `json:"transferring,omitempty"`
+	TransferError string        `json:"transfer_error,omitempty"`
+	RequestID     string        `json:"request_id"`
+	Status        string        `json:"status"`
+	CreatedAt     string        `json:"created_at"`
+	StartedAt     string        `json:"started_at"`
+	FinishedAt    string        `json:"finished_at"`
+	UpdatedAt     string        `json:"updated_at"`
+	SkillName     string        `json:"skill_name"`
+	Model         string        `json:"model,omitempty"`
+	OutputDir     string        `json:"output_dir"`
+	Files         []string      `json:"files"`
+	Error         string        `json:"error"`
+	Stdout        string        `json:"stdout,omitempty"`
+	Stderr        string        `json:"stderr,omitempty"`
+	Phase         string        `json:"phase,omitempty"`
+	Question      string        `json:"question,omitempty"`
+	Options       []string      `json:"options,omitempty"`
+	SessionID     string        `json:"session_id,omitempty"`
 }
 
 type statusResponse struct {
@@ -182,38 +188,48 @@ func statusWithLogOutput(v taskStatus, limit int) (statusResponse, error) {
 }
 
 type config struct {
-	PeriodicAddr      string
-	TaskPrefix        string
-	NodeID            string
-	RSA               protocol.RSAConnParam
-	OutputRoot        string
-	SkillsDir         string
-	CodexBin          string
-	CodexDocker       bool
-	CodexDockerBin    string
-	CodexDockerImage  string
-	CodexDockerOptDir string
-	CodexNoProxy      bool
-	Debug             bool
-	UploadBaseURL     string
-	UploadTimeout     time.Duration
-	Timeout           time.Duration
-	MaxOutput         int
-	MaxFileBytes      int
+	Mode, HTTPAddr, APIKey string
+	FetchOrigins           map[string]bool
+	Retention              time.Duration
+	periodicErr            error
+	stream                 *codexStream
+	logDir                 string
+	PeriodicAddr           string
+	TaskPrefix             string
+	NodeID                 string
+	RSA                    protocol.RSAConnParam
+	OutputRoot             string
+	SkillsDir              string
+	CodexBin               string
+	CodexDocker            bool
+	CodexDockerBin         string
+	CodexDockerImage       string
+	CodexDockerOptDir      string
+	CodexNoProxy           bool
+	Debug                  bool
+	UploadBaseURL          string
+	UploadTimeout          time.Duration
+	Timeout                time.Duration
+	MaxOutput              int
+	MaxFileBytes           int
 }
 
 type statusStore struct {
-	root string
-	mu   sync.Mutex
+	stopping map[string]bool
+	root     string
+	eventsMu sync.Mutex
+	mu       sync.Mutex
 }
 
 type taskManager struct {
-	mu      sync.Mutex
-	cancels map[string]context.CancelFunc
+	mu        sync.Mutex
+	slots     chan struct{}
+	transfers chan struct{}
+	cancels   map[string]context.CancelFunc
 }
 
 func newTaskManager() *taskManager {
-	return &taskManager{cancels: make(map[string]context.CancelFunc)}
+	return &taskManager{transfers: make(chan struct{}, 8), slots: make(chan struct{}, 8), cancels: make(map[string]context.CancelFunc)}
 }
 
 func (m *taskManager) register(id string, cancel context.CancelFunc) {

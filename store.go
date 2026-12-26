@@ -68,7 +68,17 @@ func (s *statusStore) writeUnlocked(v taskStatus) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(name, s.path(v.RequestID))
+	var prev taskStatus
+	if v.HTTP {
+		prev, _ = s.readUnlocked(v.RequestID)
+	}
+	if err := os.Rename(name, s.path(v.RequestID)); err != nil {
+		return err
+	}
+	if v.HTTP {
+		s.transitions(prev, v)
+	}
+	return nil
 }
 
 func readDeliveryFile(path string) (fileDeliveryStatus, error) {
@@ -161,30 +171,39 @@ func (s *statusStore) readDelivery(requestID, deliveryID string) (fileDeliverySt
 func (s *statusStore) create(v taskStatus, force bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stopping[v.RequestID] {
+		return errConflict
+	}
 	if existing, err := s.readUnlocked(v.RequestID); err == nil {
-		if !force || existing.Status == "queued" || existing.Status == "running" || existing.Status == "interrupted" {
-			return errors.New("request_id already exists")
+		if existing.HTTP || !force || existing.Status == "queued" || existing.Status == "running" || existing.Status == "interrupted" {
+			return errDuplicate
 		}
+	}
+	if v.HTTP {
+		dir := filepath.Join(s.root, v.RequestID)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			if os.IsExist(err) {
+				return errDuplicate
+			}
+			return err
+		}
+		for _, d := range []string{"inputs", "outputs", "work"} {
+			if err := os.MkdirAll(filepath.Join(v.OutputDir, d), 0700); err != nil {
+				os.RemoveAll(dir)
+				return err
+			}
+		}
+		if err := s.writeUnlocked(v); err != nil {
+			os.RemoveAll(dir)
+			return err
+		}
+		return nil
 	}
 	return s.writeUnlocked(v)
 }
 
 func (s *statusStore) claimWaiting(id string) (taskStatus, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	v, err := s.readUnlocked(id)
-	if err != nil {
-		return taskStatus{}, err
-	}
-	if v.Status != "waiting_for_input" {
-		return v, errors.New("request is not waiting for input")
-	}
-	v.Status = "running"
-	v.Question, v.Options, v.Phase, v.Error, v.Stdout, v.Stderr = "", nil, "", "", "", ""
-	if err := s.writeUnlocked(v); err != nil {
-		return taskStatus{}, err
-	}
-	return v, nil
+	return s.claimContinuation(id, "waiting_for_input")
 }
 
 func (s *statusStore) claimInterrupted(id string) (taskStatus, error) {
@@ -213,8 +232,12 @@ func (s *statusStore) claimContinuation(id, expectedStatus string) (taskStatus, 
 	if v.Status != expectedStatus {
 		return v, fmt.Errorf("request is not %s", expectedStatus)
 	}
+	return s.continueUnlocked(v)
+}
+
+func (s *statusStore) continueUnlocked(v taskStatus) (taskStatus, error) {
 	if v.SessionID == "" {
-		return v, errors.New("Codex session ID is missing")
+		return v, errSession
 	}
 	v.Status = "running"
 	v.StartedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -242,14 +265,14 @@ func (s *statusStore) updateSessionID(id, startedAt, sessionID string) error {
 	return s.writeUnlocked(v)
 }
 
-func (s *statusStore) claimQueued(id string) (taskStatus, error) {
+func (s *statusStore) claimQueued(id, createdAt string) (taskStatus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v, err := s.readUnlocked(id)
 	if err != nil {
 		return taskStatus{}, err
 	}
-	if v.Status != "queued" {
+	if v.Status != "queued" || createdAt != "" && v.CreatedAt != createdAt {
 		return v, errors.New("request is not queued")
 	}
 	v.Status = "running"
@@ -277,13 +300,21 @@ func (s *statusStore) writeFromRunning(v taskStatus) (bool, error) {
 func (s *statusStore) terminate(id string) (taskStatus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.terminateUnlocked(id)
+}
+func (s *statusStore) terminateUnlocked(id string) (taskStatus, error) {
 	v, err := s.readUnlocked(id)
 	if err != nil {
 		return taskStatus{}, err
 	}
-	if v.Status == "succeeded" || v.Status == "failed" || v.Status == "terminated" {
+	if v.Transferring {
+		return v, errConflict
+	}
+	if terminalStatus(v.Status) {
 		return v, nil
 	}
+
+	v.setPending("failed")
 	v.Status = "terminated"
 	v.Error = "terminated by user"
 	v.Question, v.Options, v.Phase = "", nil, ""
@@ -343,6 +374,12 @@ func removeTaskData(taskDir, statusPath string, removeAll func(string) error) er
 }
 
 func (s *statusStore) cleanup(c config, id string, now time.Time) cleanupResponse {
+	return s.clean(c, id, now, false, false)
+}
+func (s *statusStore) cleanupHTTP(c config, id string, now time.Time, manual bool) cleanupResponse {
+	return s.clean(c, id, now, true, manual)
+}
+func (s *statusStore) clean(c config, id string, now time.Time, httpOnly, manual bool) cleanupResponse {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -356,21 +393,35 @@ func (s *statusStore) cleanup(c config, id string, now time.Time) cleanupRespons
 		result.Status, result.Error = "failed", "invalid task status"
 		return result
 	}
-	if !terminalStatus(v.Status) {
+	dir := filepath.Join(s.root, id)
+	retention := retentionAge
+	if httpOnly != v.HTTP {
+		result.Status = "skipped"
+		return result
+	}
+	if v.HTTP {
+		dir = filepath.Join(dir, "workspace")
+		retention = c.Retention
+		if !terminalStatus(v.Status) {
+			v.FinishedAt = v.UpdatedAt
+			retention = max(retention, 7*24*time.Hour)
+		}
+	}
+	if s.stopping[id] || v.Transferring || v.Status == "running" || v.Status == "queued" || !v.HTTP && !terminalStatus(v.Status) {
 		result.Status, result.Error = "deferred", "request is not terminal"
 		return result
 	}
 	finishedAt, err := time.Parse(time.RFC3339Nano, v.FinishedAt)
-	if err != nil {
+	if !manual && err != nil {
 		result.Status, result.Error = "not_due", "request has no valid completion time"
 		return result
 	}
-	if finishedAt.Add(retentionAge).After(now) {
+	if !manual && finishedAt.Add(retention).After(now) {
 		result.Status, result.Error = "not_due", "retention period has not elapsed"
-		result.retryAt = finishedAt.Add(retentionAge)
+		result.retryAt = finishedAt.Add(retention)
 		return result
 	}
-	if filepath.Clean(v.OutputDir) != filepath.Join(s.root, id) {
+	if filepath.Clean(v.OutputDir) != dir {
 		result.Status, result.Error = "skipped", "request output directory is not dedicated"
 		return result
 	}

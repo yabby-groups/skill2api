@@ -66,36 +66,12 @@ func handleGenerate(job periodic.Job, store *statusStore, manager *taskManager, 
 		rejectGenerate(job, c, errors.New("request_id does not match job name"))
 		return
 	}
-	if err := validateRequest(req, c); err != nil {
-		log.Printf("event=skill2api_generate request_id=%s result=validation_failed skill_name=%s output_dir=%s error=%q", req.RequestID, req.SkillName, req.OutputDir, err)
+	svc := service{store, manager, c}
+	if _, err := svc.submit(req, false, true, nil); err != nil {
 		rejectGenerate(job, c, err)
 		return
 	}
-	names, err := skillNames(c, req.SkillName)
-	if err != nil {
-		log.Printf("event=skill2api_generate request_id=%s result=validation_failed skill_name=%s output_dir=%s error=%q", req.RequestID, req.SkillName, req.OutputDir, err)
-		rejectGenerate(job, c, err)
-		return
-	}
-	req.SkillName = strings.Join(names, ",")
-	outputDir, err := resolveOutputDir(req.OutputDir, c.OutputRoot)
-	if err != nil {
-		log.Printf("event=skill2api_generate request_id=%s result=validation_failed skill_name=%s output_dir=%s error=%q", req.RequestID, req.SkillName, req.OutputDir, err)
-		rejectGenerate(job, c, err)
-		return
-	}
-	req.OutputDir = outputDir
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	v := taskStatus{RequestID: req.RequestID, Status: "queued", CreatedAt: now, SkillName: req.SkillName, Model: req.Model, OutputDir: req.OutputDir}
-	if err := store.create(v, req.Force); err != nil {
-		log.Printf("event=skill2api_generate request_id=%s result=duplicate error=%q", req.RequestID, err)
-		rejectGenerate(job, c, err)
-		return
-	}
-	log.Printf("event=skill2api_state request_id=%s status=queued skill_name=%s output_dir=%s force=%t", req.RequestID, req.SkillName, req.OutputDir, req.Force)
-	scheduleCleanup(c, req.RequestID)
 	doneJSON(job, queuedGenerateResponse(req.RequestID, c.NodeID))
-	go execute(store, manager, c, req)
 }
 func handleStatus(job periodic.Job, store *statusStore, c config) {
 	var req statusRequest
@@ -289,68 +265,26 @@ func handleResume(job periodic.Job, store *statusStore, manager *taskManager, c 
 		failJSON(job, "invalid request_id")
 		return
 	}
-	if strings.TrimSpace(req.Answer) != "" && strings.TrimSpace(req.Instruction) != "" {
-		failJSON(job, "answer and instruction cannot both be supplied")
-		return
-	}
-	if err := validateEnvironment(req.Environment); err != nil {
-		failJSON(job, err.Error())
-		return
-	}
-	v, err := store.read(req.RequestID)
+	svc := service{store, manager, c}
+	v, err := svc.resume(req)
 	if err != nil {
-		doneJSON(job, map[string]any{"request_id": req.RequestID, "status": "not_found", "error": "request not found"})
+		status := v.Status
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			status = "not_found"
+			err = errors.New("request not found")
+		case errors.Is(err, errSession):
+			status = "conflict"
+			err = errors.New("Codex session ID is missing")
+		case errors.Is(err, errConflict):
+			err = errors.New("request is not resumable")
+		case status == "":
+			status = "failed"
+		}
+		doneJSON(job, map[string]any{"request_id": req.RequestID, "status": status, "error": err.Error()})
 		return
 	}
-	if v.Status == "waiting_for_input" {
-		if strings.TrimSpace(req.Answer) == "" {
-			doneJSON(job, map[string]any{"request_id": req.RequestID, "status": v.Status, "error": "answer is required while waiting for input"})
-			return
-		}
-		v, err = store.claimWaiting(req.RequestID)
-	} else if v.Status == "interrupted" {
-		if strings.TrimSpace(req.Answer) != "" {
-			doneJSON(job, map[string]any{"request_id": req.RequestID, "status": v.Status, "error": "answer is only valid while waiting for input"})
-			return
-		}
-		v, err = store.claimInterrupted(req.RequestID)
-	} else if v.Status == "succeeded" {
-		if strings.TrimSpace(req.Instruction) == "" {
-			doneJSON(job, map[string]any{"request_id": req.RequestID, "status": v.Status, "error": "instruction is required for a completed request"})
-			return
-		}
-		v, err = store.claimSucceeded(req.RequestID)
-	} else if v.Status == "failed" {
-		if strings.TrimSpace(req.Answer) != "" {
-			doneJSON(job, map[string]any{"request_id": req.RequestID, "status": v.Status, "error": "answer is only valid while waiting for input"})
-			return
-		}
-		v, err = store.claimFailed(req.RequestID)
-	} else if v.Status == "terminated" {
-		if strings.TrimSpace(req.Answer) != "" {
-			doneJSON(job, map[string]any{"request_id": req.RequestID, "status": v.Status, "error": "answer is only valid while waiting for input"})
-			return
-		}
-		v, err = store.claimTerminated(req.RequestID)
-	} else {
-		doneJSON(job, map[string]any{"request_id": req.RequestID, "status": v.Status, "error": "request is not resumable"})
-		return
-	}
-	if err != nil {
-		doneJSON(job, map[string]any{"request_id": req.RequestID, "status": "conflict", "error": err.Error()})
-		return
-	}
-	if v.SessionID == "" {
-		v.Status = "failed"
-		v.Error = "Codex session ID is missing"
-		v.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
-		_ = store.write(v)
-		doneJSON(job, map[string]any{"request_id": req.RequestID, "status": v.Status, "error": v.Error})
-		return
-	}
-	scheduleCleanup(c, req.RequestID)
-	doneJSON(job, map[string]any{"request_id": req.RequestID, "status": "running"})
-	go executeResume(store, manager, c, req, v)
+	doneJSON(job, map[string]any{"request_id": req.RequestID, "status": v.Status})
 }
 
 func handleTerminate(job periodic.Job, store *statusStore, manager *taskManager, c config) {
@@ -371,24 +305,19 @@ func handleTerminate(job periodic.Job, store *statusStore, manager *taskManager,
 		failJSON(job, "invalid request_id")
 		return
 	}
-	v, err := store.terminate(req.RequestID)
+	svc := service{store, manager, c}
+	v, err := svc.terminate(req.RequestID)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			doneJSON(job, map[string]any{"request_id": req.RequestID, "status": "not_found", "error": "request not found"})
 			return
 		}
-		doneJSON(job, map[string]any{"request_id": req.RequestID, "status": "failed", "error": err.Error()})
-		return
-	}
-	if v.Status == "terminated" {
-		manager.cancel(req.RequestID)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := removeDockerContainer(ctx, c, req.RequestID); err != nil {
-			log.Printf("event=skill2api_terminate request_id=%s result=container_cleanup_failed error=%q", req.RequestID, err)
+		if v.Status == "terminated" {
 			doneJSON(job, map[string]any{"request_id": req.RequestID, "status": v.Status, "error": err.Error()})
 			return
 		}
+		doneJSON(job, map[string]any{"request_id": req.RequestID, "status": "failed", "error": err.Error()})
+		return
 	}
 	doneJSON(job, map[string]any{"request_id": req.RequestID, "status": v.Status, "error": v.Error})
 }

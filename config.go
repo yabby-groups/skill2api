@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/Lupino/go-periodic/protocol"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -13,14 +14,39 @@ import (
 )
 
 func newConfig() (config, error) {
+	runMode := firstEnvDefault("SKILL2API_MODE", "periodic")
+	if runMode != "http" && runMode != "periodic" && runMode != "both" {
+		return config{}, errors.New("invalid SKILL2API_MODE")
+	}
+	httpAddr := firstEnvDefault("SKILL2API_HTTP_ADDR", "127.0.0.1:8080")
+	key := strings.TrimSpace(os.Getenv("SKILL2API_HTTP_API_KEY"))
+	origins := map[string]bool{}
+	retention := envDuration("SKILL2API_RETENTION_SECONDS", retentionAge)
+	if runMode != "periodic" {
+		host, _, err := net.SplitHostPort(httpAddr)
+		if err != nil {
+			return config{}, err
+		}
+		if key == "" && host != "localhost" && !net.ParseIP(host).IsLoopback() {
+			return config{}, errors.New("SKILL2API_HTTP_API_KEY required outside loopback")
+		}
+		if retention <= 0 {
+			return config{}, errors.New("SKILL2API_RETENTION_SECONDS must be positive")
+		}
+		for _, raw := range strings.Split(os.Getenv("SKILL2API_FETCH_ALLOWED_ORIGINS"), ",") {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				continue
+			}
+			u, e := url.Parse(raw)
+			if e != nil || !validFetchURL(u) || u.Path != "" || u.RawQuery != "" {
+				return config{}, errors.New("invalid SKILL2API_FETCH_ALLOWED_ORIGINS")
+			}
+			origins[origin(u)] = true
+		}
+	}
 	addr := strings.TrimRight(strings.TrimSpace(os.Getenv("PERIODIC_PORT")), "/")
-	if addr == "" {
-		return config{}, errors.New("PERIODIC_PORT is required")
-	}
 	nodeID := strings.TrimSpace(os.Getenv("SKILL2API_NODE_ID"))
-	if !validID(nodeID) {
-		return config{}, errors.New("SKILL2API_NODE_ID must be a safe non-empty identifier")
-	}
 	root, err := filepath.Abs(strings.TrimSpace(os.Getenv("SKILL2API_OUTPUT_ROOT")))
 	if err != nil || root == "." || strings.TrimSpace(os.Getenv("SKILL2API_OUTPUT_ROOT")) == "" {
 		return config{}, errors.New("SKILL2API_OUTPUT_ROOT is required")
@@ -29,19 +55,28 @@ func newConfig() (config, error) {
 	if skills == "" {
 		skills = "skills"
 	}
-	mode, err := parseRSAMode(os.Getenv("PERIODIC_RSA_MODE"))
-	if err != nil {
-		return config{}, err
-	}
 	priv := strings.TrimSpace(os.Getenv("PERIODIC_RSA_PRIVATE_KEY_PATH"))
 	pub := strings.TrimSpace(os.Getenv("PERIODIC_RSA_PUBLIC_KEY_PATH"))
-	if mode != protocol.ModePlain && (priv == "" || pub == "") {
-		return config{}, errors.New("generation RSA key paths are required unless plain mode is selected")
+	mode := protocol.ModePlain
+	var periodicErr error
+	if runMode != "http" {
+		mode, periodicErr = parseRSAMode(os.Getenv("PERIODIC_RSA_MODE"))
+		switch {
+		case addr == "":
+			periodicErr = errors.New("PERIODIC_PORT is required")
+		case !validID(nodeID):
+			periodicErr = errors.New("SKILL2API_NODE_ID must be a safe non-empty identifier")
+		case periodicErr == nil && mode != protocol.ModePlain && (priv == "" || pub == ""):
+			periodicErr = errors.New("generation RSA key paths are required unless plain mode is selected")
+		}
+		if runMode == "periodic" && periodicErr != nil {
+			return config{}, periodicErr
+		}
 	}
 	// Video-generation skills can legitimately spend hours waiting on remote providers.
 	timeout := envDuration("SKILL2API_CODEX_TIMEOUT_SECONDS", 6*time.Hour)
-	if timeout <= 0 {
-		return config{}, errors.New("SKILL2API_CODEX_TIMEOUT_SECONDS must be positive")
+	if timeout < 0 {
+		return config{}, errors.New("SKILL2API_CODEX_TIMEOUT_SECONDS must be nonnegative")
 	}
 	limit := envInt("SKILL2API_MAX_OUTPUT_BYTES", maxOutput)
 	if limit < 1024 {
@@ -52,7 +87,7 @@ func newConfig() (config, error) {
 		fileLimit = maxFileBytes
 	}
 	uploadTimeout := envDuration("SKILL2API_FILE_UPLOAD_TIMEOUT_SECONDS", fileUploadTimeout)
-	if uploadTimeout <= 0 {
+	if runMode != "http" && uploadTimeout <= 0 {
 		return config{}, errors.New("SKILL2API_FILE_UPLOAD_TIMEOUT_SECONDS must be positive")
 	}
 	noProxy, err := strconv.ParseBool(firstEnvDefault("SKILL2API_CODEX_NO_PROXY", "false"))
@@ -83,10 +118,35 @@ func newConfig() (config, error) {
 	}
 	uploadBaseURL := strings.TrimRight(firstEnvDefault("SKILL2API_UPLOAD_BASE_URL", "https://huabot.com"), "/")
 	uploadURL, err := url.ParseRequestURI(uploadBaseURL)
-	if err != nil || uploadURL.Scheme == "" || uploadURL.Host == "" {
+	if runMode != "http" && (err != nil || uploadURL.Scheme == "" || uploadURL.Host == "") {
 		return config{}, errors.New("SKILL2API_UPLOAD_BASE_URL must be an absolute URL")
 	}
-	return config{PeriodicAddr: addr, TaskPrefix: strings.TrimSpace(os.Getenv("TASK_PREFIX")), NodeID: nodeID, RSA: protocol.RSAConnParam{Mode: mode, PrivateKeyPath: priv, ServerPublicKeyPath: pub}, OutputRoot: root, SkillsDir: skills, CodexBin: firstEnvDefault("SKILL2API_CODEX_BIN", "codex"), CodexDocker: dockerEnabled, CodexDockerBin: firstEnvDefault("SKILL2API_CODEX_DOCKER_BIN", "docker"), CodexDockerImage: firstEnvDefault("SKILL2API_CODEX_DOCKER_IMAGE", "lupino/sandbox-runner:latest"), CodexDockerOptDir: optDir, CodexNoProxy: noProxy, Debug: debug, UploadBaseURL: uploadBaseURL, UploadTimeout: uploadTimeout, Timeout: timeout, MaxOutput: limit, MaxFileBytes: fileLimit}, nil
+	return config{Mode: runMode,
+		HTTPAddr:     httpAddr,
+		APIKey:       key,
+		FetchOrigins: origins,
+		Retention:    retention, periodicErr: periodicErr,
+		PeriodicAddr: addr,
+		TaskPrefix:   strings.TrimSpace(os.Getenv("TASK_PREFIX")),
+		NodeID:       nodeID,
+		RSA: protocol.RSAConnParam{Mode: mode,
+			PrivateKeyPath:      priv,
+			ServerPublicKeyPath: pub},
+		OutputRoot:        root,
+		SkillsDir:         skills,
+		CodexBin:          firstEnvDefault("SKILL2API_CODEX_BIN", "codex"),
+		CodexDocker:       dockerEnabled,
+		CodexDockerBin:    firstEnvDefault("SKILL2API_CODEX_DOCKER_BIN", "docker"),
+		CodexDockerImage:  firstEnvDefault("SKILL2API_CODEX_DOCKER_IMAGE", "lupino/sandbox-runner:latest"),
+		CodexDockerOptDir: optDir,
+		CodexNoProxy:      noProxy,
+		Debug:             debug,
+		UploadBaseURL:     uploadBaseURL,
+		UploadTimeout:     uploadTimeout,
+		Timeout:           timeout,
+		MaxOutput:         limit,
+		MaxFileBytes:      fileLimit,
+	}, nil
 }
 func firstEnvDefault(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
