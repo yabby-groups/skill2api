@@ -4,6 +4,8 @@ Skill2API runs asynchronous Codex skills in one Go process. It provides a native
 HTTP API and the existing Periodic worker. Each transport calls the shared
 task service directly. Use one process per output root.
 
+See the [qcloud deployment guide](DEPLOY.md) for setup, upgrades, verification and rollback.
+
 ## Direct HTTP with an encrypted user API key
 
 Clients fetch the worker address and its public key together from Myna
@@ -18,7 +20,7 @@ origin, including the scheme and port, without a trailing slash.
 
 ```bash
 umask 077
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out worker.pem
+test -e worker.pem || openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out worker.pem
 openssl pkey -in worker.pem -pubout
 ```
 
