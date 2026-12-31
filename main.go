@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"log"
 	"net/http"
 	"os"
@@ -42,10 +41,6 @@ func main() {
 		}
 	}
 	svc := &service{store, manager, c}
-	if c.control != nil {
-		manager.slots = make(chan struct{}, c.control.capacity)
-		go svc.heartbeat(context.Background())
-	}
 	go svc.sweep()
 	server := &http.Server{Addr: c.HTTPAddr, Handler: svc.routes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
 	log.Printf("event=http_listen addr=%s", c.HTTPAddr)

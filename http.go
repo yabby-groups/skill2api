@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -82,15 +81,31 @@ func (s *service) routes() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
-		var grant *taskGrant
-		if s.c.APIKey != "" {
-			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.c.APIKey)) != 1 {
-				grant = s.c.control.verify(r.Header.Get("Authorization"))
-				if grant == nil {
-					w.Header().Set("WWW-Authenticate", "Bearer")
-					problem(w, 401, "authentication required")
+		var userKey string
+		if s.c.byok != nil {
+			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.c.APIKey)) == 1 {
+				if r.Method != "GET" || (r.URL.Path != "/health" && r.URL.Path != "/v1/skills") {
+					problem(w, 403, "use a model API key for tasks")
 					return
 				}
+			} else {
+				userKey = s.c.byok.open(r)
+				if userKey == "" || subtle.ConstantTimeCompare([]byte(userKey), []byte(s.c.APIKey)) == 1 {
+					problem(w, 401, "encrypted model API key required")
+					return
+				}
+				if r.Method == "GET" && (r.URL.Path == "/health" || r.URL.Path == "/v1/skills" || r.URL.Path == "/v1/tasks") {
+					if code := checkProviderKey(r.Context(), userKey); code != 0 {
+						problem(w, code, "model API key validation failed")
+						return
+					}
+				}
+			}
+		} else if s.c.APIKey != "" {
+			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.c.APIKey)) != 1 {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				problem(w, 401, "authentication required")
+				return
 			}
 		} else {
 			host, _, _ := net.SplitHostPort(r.RemoteAddr)
@@ -99,28 +114,26 @@ func (s *service) routes() http.Handler {
 				return
 			}
 		}
-		if grant != nil && !(r.Method == "POST" && r.URL.Path == "/v1/tasks") {
-			rest, ok := strings.CutPrefix(r.URL.Path, "/v1/tasks/")
-			id, _, _ := strings.Cut(rest, "/")
-			if !ok || id != grant.ID {
-				problem(w, 403, "task access denied")
-				return
-			}
-		}
 		switch r.Method + " " + r.URL.Path {
 		case "GET /health":
 			respond(w, 200, fields{"status": "ok"})
 			return
 		case "GET /v1/skills":
-			names, err := s.availableSkills()
+			list, err := os.ReadDir(s.c.SkillsDir)
 			if err != nil {
 				problem(w, 500, "skills unavailable")
 				return
 			}
+			names := []string{}
+			for _, d := range list {
+				if _, err := skillDir(s.c, d.Name()); err == nil {
+					names = append(names, d.Name())
+				}
+			}
 			respond(w, 200, names)
 			return
 		case "POST /v1/tasks":
-			s.createHTTP(w, r, grant)
+			s.createHTTP(w, r, userKey)
 			return
 		case "GET /v1/tasks":
 			entries, err := os.ReadDir(s.store.root)
@@ -131,7 +144,7 @@ func (s *service) routes() http.Handler {
 			tasks := []fields{}
 			for _, entry := range entries {
 				if entry.IsDir() {
-					if v, e := s.lookup(entry.Name()); e == nil {
+					if v, e := s.lookup(entry.Name()); e == nil && s.c.ownsTask(v, userKey) {
 						tasks = append(tasks, view(v))
 					}
 				}
@@ -150,8 +163,8 @@ func (s *service) routes() http.Handler {
 			serviceError(w, err)
 			return
 		}
-		if grant != nil && (v.Owner != grant.UID || v.SkillName != grant.Skill || v.Model != grant.Model) {
-			problem(w, 403, "task access denied")
+		if !s.c.ownsTask(v, userKey) {
+			problem(w, 404, "task not found")
 			return
 		}
 		if name, ok := strings.CutPrefix(action, "files/"); ok && name != "" && (r.Method == "GET" || r.Method == "HEAD") {
@@ -163,11 +176,6 @@ func (s *service) routes() http.Handler {
 			respond(w, 200, view(v))
 			return
 		case "GET events", "GET logs":
-			if grant != nil && action == "events" {
-				ctx, cancel := context.WithDeadline(r.Context(), grant.ExpiresAt.Time)
-				defer cancel()
-				r = r.WithContext(ctx)
-			}
 			s.history(w, r, v, action == "events")
 			return
 		case "POST files":
@@ -189,7 +197,7 @@ func (s *service) routes() http.Handler {
 			}
 			v, err = s.beginTransfer(id)
 			if err == nil {
-				s.fetch(v, req.Files, false)
+				s.fetch(v, req.Files, false, nil)
 			}
 		case "POST start":
 			var req struct {
@@ -199,7 +207,7 @@ func (s *service) routes() http.Handler {
 			if r.ContentLength != 0 && !decode(w, r, &req) {
 				return
 			}
-			v, err = s.start(id, req.Restart, req.Instruction)
+			v, err = s.start(id, req.Restart, req.Instruction, modelEnvironment(userKey))
 		case "POST messages", "POST resume":
 			var req struct{ Answer, Instruction string }
 			if !decode(w, r, &req) {
@@ -212,7 +220,7 @@ func (s *service) routes() http.Handler {
 				}
 				v, err = s.message(id, req.Instruction)
 			} else {
-				v, err = s.resume(resumeRequest{RequestID: id, Answer: req.Answer, Instruction: req.Instruction})
+				v, err = s.resume(resumeRequest{RequestID: id, Environment: modelEnvironment(userKey), Answer: req.Answer, Instruction: req.Instruction})
 			}
 		case "POST terminate":
 			v, err = s.terminate(id)
@@ -244,7 +252,7 @@ func (s *service) routes() http.Handler {
 	})
 }
 
-func (s *service) createHTTP(w http.ResponseWriter, r *http.Request, grant *taskGrant) {
+func (s *service) createHTTP(w http.ResponseWriter, r *http.Request, userKey string) {
 	var input struct {
 		ID     string       `json:"request_id"`
 		Skill  string       `json:"skill_name"`
@@ -260,15 +268,18 @@ func (s *service) createHTTP(w http.ResponseWriter, r *http.Request, grant *task
 		problem(w, 400, "invalid files")
 		return
 	}
-	var owner int64
-	if grant != nil {
-		if grant.ID != input.ID || grant.Skill != input.Skill || grant.Model != input.Model {
-			problem(w, 403, "task access denied")
+	if userKey != "" {
+		if input.ID != "" {
+			problem(w, 400, "omit request_id for user-key tasks")
 			return
 		}
-		owner = grant.UID
+		if code := checkProviderKey(r.Context(), userKey); code != 0 {
+			problem(w, code, "model API key validation failed")
+			return
+		}
+		input.ID = newUserTaskID()
 	}
-	v, err := s.submit(generateRequest{owner: owner, RequestID: input.ID, SkillName: input.Skill, Prompt: input.Prompt, Model: input.Model}, true, input.Auto, input.Files)
+	v, err := s.submit(generateRequest{Environment: modelEnvironment(userKey), RequestID: input.ID, SkillName: input.Skill, Prompt: input.Prompt, Model: input.Model}, true, input.Auto, input.Files)
 	if err != nil {
 		serviceError(w, err)
 		return

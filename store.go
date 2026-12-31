@@ -404,10 +404,10 @@ func (s *statusStore) clean(c config, id string, now time.Time, httpOnly, manual
 		retention = c.Retention
 		if !terminalStatus(v.Status) {
 			v.FinishedAt = v.UpdatedAt
-			retention = max(retention, 7*24*time.Hour)
 		}
 	}
-	if s.stopping[id] || v.Transferring || v.Status == "running" || v.Status == "queued" || !v.HTTP && !terminalStatus(v.Status) {
+	if s.stopping[id] || v.Transferring || s.readers[id] > 0 ||
+		v.Status == "running" || v.Status == "queued" || !v.HTTP && !terminalStatus(v.Status) {
 		result.Status, result.Error = "deferred", "request is not terminal"
 		return result
 	}

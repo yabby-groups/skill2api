@@ -262,10 +262,7 @@ func codexRequestEnvironment(c config, values map[string]string) map[string]stri
 	}
 	baseURL := strings.TrimSpace(merged["OPENAI_BASE_URL"])
 	if baseURL == "" {
-		baseURL = strings.TrimSpace(os.Getenv("OPENAI_BASE_URL"))
-	}
-	if baseURL == "" {
-		baseURL = "https://api.huabot.com/v1"
+		baseURL = providerURL()
 	}
 	merged["OPENAI_BASE_URL"] = baseURL
 	return merged
@@ -377,7 +374,7 @@ func newCodexCommandSkills(ctx context.Context, c config, requestID, outputDir s
 			nativeEnvironment[key] = value
 		}
 		nativeEnvironment["HOME"] = home
-		if c.control != nil && directID.MatchString(requestID) {
+		if c.byok != nil {
 			// Shared CLI login state must never override the task owner's provider.
 			nativeEnvironment["CODEX_HOME"] = filepath.Join(home, ".codex")
 			if err := prepareProviderHome(home, environment["OPENAI_BASE_URL"], false); err != nil {
@@ -461,9 +458,12 @@ func codexEnvironment(environ []string, overrides map[string]string, noProxy boo
 	var merged []string
 	for _, pair := range environ {
 		k, _, _ := strings.Cut(pair, "=")
-		if k != "SKILL2API_HTTP_API_KEY" && k != "SKILL2API_NODE_SECRET" && k != "SKILL2API_NODES" && k != "CODEX_THREAD_ID" && k != "CODEX_SESSION_ID" {
-			merged = append(merged, pair)
+		switch k {
+		case "SKILL2API_BYOK_PRIVATE_KEY_FILE", "SKILL2API_USER_API_KEY", "SKILL2API_HTTP_API_KEY",
+			"CODEX_THREAD_ID", "CODEX_SESSION_ID":
+			continue
 		}
+		merged = append(merged, pair)
 	}
 	keys := make([]string, 0, len(overrides))
 	for key := range overrides {

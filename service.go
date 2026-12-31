@@ -52,8 +52,14 @@ func (s *service) submit(req generateRequest, httpTask, auto bool, files []remot
 	if err != nil {
 		return v, err
 	}
-	v = taskStatus{Owner: req.owner, RequestID: req.RequestID, Status: "queued", CreatedAt: nowUTC(), SkillName: req.SkillName, Model: req.Model, OutputDir: req.OutputDir, HTTP: httpTask}
+	v = taskStatus{RequestID: req.RequestID, Status: "queued", CreatedAt: nowUTC(), SkillName: req.SkillName, Model: req.Model, OutputDir: req.OutputDir, HTTP: httpTask}
 	if httpTask {
+		if s.c.byok != nil {
+			if req.Environment["OPENAI_API_KEY"] == "" {
+				return taskStatus{}, errors.New("missing model API key")
+			}
+			v.KeyTag = s.c.keyTag(req.RequestID, req.Environment["OPENAI_API_KEY"])
+		}
 		v.Prompt = req.Prompt
 		v.Status = "created"
 		if len(files) > 0 {
@@ -73,14 +79,17 @@ func (s *service) submit(req generateRequest, httpTask, auto bool, files []remot
 		go scheduleCleanup(s.c, v.RequestID)
 	}
 	if v.Transferring {
-		s.fetch(v, files, auto)
+		if !auto {
+			req.Environment = nil
+		}
+		s.fetch(v, files, auto, req.Environment)
 	} else if v.Status == "queued" {
 		go execute(s.store, s.manager, s.c, req)
 	}
 	return v, nil
 }
 
-func (s *service) start(id string, restart bool, instruction string) (taskStatus, error) {
+func (s *service) start(id string, restart bool, instruction string, env map[string]string) (taskStatus, error) {
 	st := s.store
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -94,10 +103,10 @@ func (s *service) start(id string, restart bool, instruction string) (taskStatus
 	if strings.TrimSpace(instruction) != "" {
 		v.enqueue(instruction)
 	}
-	return s.queueUnlocked(v)
+	return s.queueUnlocked(v, env)
 }
 
-func (s *service) queueUnlocked(v taskStatus) (taskStatus, error) {
+func (s *service) queueUnlocked(v taskStatus, env map[string]string) (taskStatus, error) {
 	st := s.store
 	id := v.RequestID
 	v.StartedAt = ""
@@ -105,7 +114,7 @@ func (s *service) queueUnlocked(v taskStatus) (taskStatus, error) {
 	if err := st.writeUnlocked(v); err != nil {
 		return v, err
 	}
-	go execute(st, s.manager, s.c, generateRequest{createdAt: v.CreatedAt, RequestID: id, SkillName: v.SkillName, Prompt: v.Prompt, Model: v.Model, OutputDir: v.OutputDir})
+	go execute(st, s.manager, s.c, generateRequest{createdAt: v.CreatedAt, Environment: env, RequestID: id, SkillName: v.SkillName, Prompt: v.Prompt, Model: v.Model, OutputDir: v.OutputDir})
 	return v, nil
 }
 
@@ -208,18 +217,20 @@ func (s *service) terminate(id string) (taskStatus, error) {
 
 func (s *service) sweep() {
 	interval := min(time.Hour, s.c.Retention)
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 	for {
+		next := time.Now().Add(interval)
 		entries, err := os.ReadDir(s.store.root)
 		if err != nil {
 			log.Print("event=cleanup_scan_failed")
 		}
 		for _, entry := range entries {
 			if entry.IsDir() && validID(entry.Name()) && !s.manager.active(entry.Name()) {
-				s.store.cleanupHTTP(s.c, entry.Name(), time.Now().UTC(), false)
+				result := s.store.cleanupHTTP(s.c, entry.Name(), time.Now().UTC(), false)
+				if !result.retryAt.IsZero() && result.retryAt.Before(next) {
+					next = result.retryAt
+				}
 			}
 		}
-		<-ticker.C
+		time.Sleep(time.Until(next))
 	}
 }

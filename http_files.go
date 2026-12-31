@@ -72,7 +72,36 @@ func contentType(name string) string {
 	return t
 }
 
+// Pin downloads without taking the exclusive upload lock or updating the
+// retention clock. Recheck the task after authorization in case it was deleted.
+func (st *statusStore) pinFiles(v taskStatus) (func(), error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	current, err := st.readUnlocked(v.RequestID)
+	if err != nil || current.CreatedAt != v.CreatedAt || current.OutputDir != v.OutputDir {
+		return nil, os.ErrNotExist
+	}
+	if st.readers == nil {
+		st.readers = make(map[string]int)
+	}
+	st.readers[v.RequestID]++
+	return func() {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		st.readers[v.RequestID]--
+		if st.readers[v.RequestID] == 0 {
+			delete(st.readers, v.RequestID)
+		}
+	}, nil
+}
+
 func (s *service) files(w http.ResponseWriter, r *http.Request, v taskStatus, name string) {
+	release, err := s.store.pinFiles(v)
+	if err != nil {
+		serviceError(w, err)
+		return
+	}
+	defer release()
 	root, err := os.OpenRoot(v.OutputDir)
 	if err != nil {
 		problem(w, 404, "workspace unavailable")
@@ -139,7 +168,7 @@ func (s *service) beginTransfer(id string) (taskStatus, error) {
 	return v, st.writeUnlocked(v)
 }
 
-func (s *service) endTransfer(id string, transferErr error, auto bool) {
+func (s *service) endTransfer(id string, transferErr error, auto bool, env map[string]string) {
 	st := s.store
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -156,7 +185,7 @@ func (s *service) endTransfer(id string, transferErr error, auto bool) {
 		v.FinishedAt = nowUTC()
 	}
 	if auto && transferErr == nil {
-		_, e = s.queueUnlocked(v)
+		_, e = s.queueUnlocked(v, env)
 	} else {
 		e = st.writeUnlocked(v)
 	}
@@ -222,7 +251,7 @@ func (s *service) upload(w http.ResponseWriter, r *http.Request, v taskStatus) {
 	if len(names) == 0 && err == nil {
 		err = errInvalidFile
 	}
-	s.endTransfer(v.RequestID, err, false)
+	s.endTransfer(v.RequestID, err, false, nil)
 	if err != nil {
 		code, msg := fileError(err)
 		problem(w, code, msg)

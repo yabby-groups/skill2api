@@ -4,49 +4,96 @@ Skill2API runs asynchronous Codex skills in one Go process. It provides a native
 HTTP API and the existing Periodic worker. Each transport calls the shared
 task service directly. Use one process per output root.
 
-## Myna-managed direct HTTP
+## Direct HTTP with an encrypted user API key
 
-Use one persistent output root per node. Configure the normal HTTP settings
-below, plus the following variables. Set both credentials through a secret
-manager before starting the process.
+Clients fetch the worker address and its public key together from Myna
+over HTTPS. All task requests go to the worker, without OAuth or Periodic.
 
-| Variable | Meaning |
-|---|---|
-| `SKILL2API_MODE=http` | Managed nodes run HTTP only. Also the default when the Myna URL is set. |
-| `SKILL2API_MYNA_URL` | Myna HTTPS origin, e.g. `https://myna.example.com`. |
-| `SKILL2API_PUBLIC_URL` | Client-reachable HTTPS origin for this machine, exactly as approved on Myna. |
-| `SKILL2API_NODE_ID` | Stable ID from Myna's node map, e.g. `render-1`. |
-| `SKILL2API_NODE_SECRET` | Unique random node credential shared with Myna, minimum 32 printable ASCII characters. |
-| `SKILL2API_HTTP_API_KEY` | Separate private admin key with full access. Never distribute it to task clients. |
-| `SKILL2API_CAPACITY` | Concurrent execution slots, 1–1024, default 8. |
-
-On Myna configure `SKILL2API_NODES` with a JSON object mapping each node
-ID to its `endpoint` and `secret`. Terminate TLS on the node, forward
-Authorization and Last-Event-ID, allow streaming multipart uploads and
-disable buffering for SSE. No Periodic server, RSA keys or temporary-file
-delivery service is required. The release binary still includes the
-legacy transport for standalone use.
-
-The node reports its skills and load every 15 seconds. Myna assigns the
-client one task ID, HTTPS endpoint and a 15-minute task bearer token.
-Create the task with exactly the assigned ID, skill and model. The token
-authorizes only that task, including file transfer, events and controls.
-Myna supplies the owner's model credential over HTTPS when execution starts
-or resumes. Managed native tasks use a private CODEX_HOME and the configured
-OPENAI_BASE_URL. Use Docker isolation for untrusted users. Keep the admin
-key, node credential and model credentials out of client applications.
-
-The Python example needs a Myna OAuth client authorized for `skill2api`
-and `offline_access`. It streams local media directly to a worker with
-the hypit skill, follows SSE and downloads the resulting MP4. Reuse
-`--request-id ID` to reconnect or add `--append-prompt TEXT`,
-`--answer TEXT` or `--terminate`. Use `--token-id ID` when selecting
-a specific user-owned billing token on creation.
+Keep a persistent RSA private key on the worker outside the output and
+skills directories. Generate it once with permissions 0600. Publish its
+public PEM in Myna's `SKILL2API_PUBLIC_KEYS` JSON map under the single worker
+origin, including the scheme and port, without a trailing slash.
 
 ```bash
-python3 test_skill2api_http.py --base-url https://myna.example.com --client-id CLIENT_ID --login
-python3 test_skill2api_http.py --base-url https://myna.example.com --client-id CLIENT_ID video.mp4 image.png
+umask 077
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out worker.pem
+openssl pkey -in worker.pem -pubout
 ```
+
+Use the existing startup script with these environment settings. Set a
+stable private `SKILL2API_HTTP_API_KEY` of at least 32 random characters.
+It protects ownership tags and permits operator health and skill checks.
+Changing it prevents access to existing tasks. Keep debug logging off.
+
+```bash
+export SKILL2API_MODE=http
+export SKILL2API_BYOK=true
+export SKILL2API_BYOK_PRIVATE_KEY_FILE="$PWD/worker.pem"
+export SKILL2API_HTTP_ADDR=0.0.0.0:18080
+export SKILL2API_OUTPUT_ROOT=output
+export SKILL2API_SKILLS_DIR=skills
+export SKILL2API_RETENTION_SECONDS=86400
+export SKILL2API_CODEX_DOCKER=true
+export OPENAI_BASE_URL=https://api.huabot.com/v1
+```
+
+Restrict the listener to trusted clients. Plain HTTP protects only the
+encrypted API key. Files, prompts and responses can be read or changed in
+transit. Use a private network or HTTPS for sensitive tasks. The configured
+model provider receives the key and must support GET /models and Responses.
+
+The Python example fetches `GET /api/skill2api/public-key/`
+from `https://huabot.com` (override with `--base-url`). The client prompts
+for the user key or reads `SKILL2API_USER_API_KEY`. No local key file is
+needed. The video example runs hypit and can incur charges.
+
+```bash
+python3 -m pip install cryptography
+python3 test_skill2api_http.py video.mp4 image.png
+python3 test_skill2api_http.py --request-id TASK_ID --delete
+```
+
+### HTTP protocol
+
+For user-key mode omit `request_id` on creation. Read the assigned ID from
+`data.request_id`. Each request carries a freshly encrypted credential in
+`Authorization: Skill2API-Key <unix-seconds>.<ciphertext>`. Use RSA-OAEP
+with SHA-256 and MGF1-SHA256. The plaintext is the printable ASCII model
+key (up to 318 bytes with RSA-3072). Encode the ciphertext as unpadded
+base64url. The OAEP label is the following UTF-8 string with LF separators
+and no trailing newline.
+
+```text
+skill2api-v1
+<unix-seconds>
+<uppercase HTTP method>
+<escaped path including any query>
+```
+
+The worker allows 60 seconds of clock skew and rejects reused ciphertext
+within a process. Always generate new ciphertext on retry or SSE reconnect.
+HTTPS protects the request body and response. The worker uses the decrypted
+key in memory for provider requests and execution. The private task status
+records a task-specific HMAC ownership tag. The original key is required
+again after a restart or resume. The tag cannot recover the key. Other keys
+cannot list, read, modify or delete this user's tasks. Avoid including keys
+in prompts or input files.
+
+## HTTP task retention
+
+Default retention is 24 hours (`SKILL2API_RETENTION_SECONDS=86400`).
+Completed, failed and terminated tasks age from completion. A later input
+transfer resets that deadline. Drafts, interrupted tasks and tasks awaiting
+input age from their last update. Reading status or downloading a result
+does not reset the deadline. The worker scans at startup and during runtime.
+It defers cleanup during execution, queuing, cancellation, uploads and
+downloads. Archive results before expiry. Upgrading also applies this
+shorter deadline to existing idle tasks previously retained for seven days.
+
+`DELETE /v1/tasks/{id}` removes the idle task immediately, including its
+workspace, metadata, event journal, private logs and Codex session.
+A busy task returns 409. A completed deletion returns
+`{"data":{"status":"deleted"}}`. Client downloads remain untouched.
 
 ## Start standalone HTTP
 
@@ -76,9 +123,9 @@ export SKILL2API_HTTP_ADDR=127.0.0.1:8080
 | --- | --- |
 | `SKILL2API_MODE` | `periodic` by default. `http` skips Periodic, RSA, node ID and temporary delivery configuration. `both` starts the worker independently, with HTTP available during connection retries. Invalid Periodic configuration disables that worker in `both`. |
 | `SKILL2API_HTTP_ADDR` | Default `127.0.0.1:8080`. A non-loopback listener requires a key. |
-| `SKILL2API_HTTP_API_KEY` | In standalone mode, all routes with a configured key require `Authorization: Bearer <key>`. Without it only direct local clients without Origin are accepted. Set a key behind a proxy and terminate TLS before exposing the service externally. One key grants access to all HTTP tasks. |
+| `SKILL2API_HTTP_API_KEY` | In standalone mode without BYOK, all routes with a configured key require `Authorization: Bearer <key>`. Without it only direct local clients without Origin are accepted. Set a key behind a proxy and terminate TLS before exposing the service externally. One key grants access to all HTTP tasks. |
 | `SKILL2API_FETCH_ALLOWED_ORIGINS` | Comma-separated exact internal origins such as `https://files.internal:8443,http://127.0.0.1:9001`. Empty by default. No paths, wildcards or credentials. |
-| `SKILL2API_RETENTION_SECONDS` | HTTP terminal tasks default to 86400 seconds. Draft, interrupted and waiting tasks get at least seven days since their last update. Startup and periodic sweeps skip execution and transfers. |
+| `SKILL2API_RETENTION_SECONDS` | All idle HTTP tasks default to 86400 seconds. See HTTP task retention above. |
 | `SKILL2API_CODEX_TIMEOUT_SECONDS` | Per turn, default 21600. Set 0 to disable the fixed timeout. No token budget or required usage summary. |
 
 The existing Codex, Docker and skill settings apply to both transports.

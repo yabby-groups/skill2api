@@ -155,7 +155,7 @@ func TestHTTPFileBoundary(t *testing.T) {
 	}
 	request(t, s, "DELETE", "/v1/tasks/one", "", 409)
 	request(t, s, "POST", "/v1/tasks/one/start", "", 409)
-	s.endTransfer("one", nil, false)
+	s.endTransfer("one", nil, false, nil)
 	request(t, s, "DELETE", "/v1/tasks/one", "", 200)
 }
 

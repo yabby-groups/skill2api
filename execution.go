@@ -58,10 +58,6 @@ func runTurns(st *statusStore, m *taskManager, c config, v taskStatus, req gener
 			return
 		}
 	}
-	var authErr error
-	if v.Owner != 0 {
-		req.Environment, authErr = c.control.environment(ctx, v)
-	}
 	for {
 		result := v
 		result.Messages = append([]taskMessage(nil), v.Messages...)
@@ -84,14 +80,7 @@ func runTurns(st *statusStore, m *taskManager, c config, v taskStatus, req gener
 		}
 		c.stream = newStream(st, v, c)
 		log.Printf("event=skill2api_state request_id=%s status=running", id)
-		if authErr != nil {
-			result.Status, result.Error, result.FinishedAt = "failed", authErr.Error(), nowUTC()
-		} else {
-			if v.Owner != 0 && resume != nil {
-				resume.Environment = req.Environment
-			}
-			runTurn(ctx, st, c, &result, req, resume)
-		}
+		runTurn(ctx, st, c, &result, req, resume)
 		st.mu.Lock()
 		cur, err := st.readUnlocked(id)
 		if err != nil || cur.Status != "running" || cur.StartedAt != v.StartedAt {
@@ -111,7 +100,7 @@ func runTurns(st *statusStore, m *taskManager, c config, v taskStatus, req gener
 		again := len(cur.Messages) > len(v.Messages) && result.Status == "succeeded" && result.SessionID != ""
 		if again {
 			result.Status, result.FinishedAt, result.StartedAt = "running", "", nowUTC()
-			resume = &resumeRequest{RequestID: id}
+			resume = &resumeRequest{RequestID: id, Environment: req.Environment}
 		} else {
 			if result.Status != "waiting_for_input" {
 				result.setPending("failed")

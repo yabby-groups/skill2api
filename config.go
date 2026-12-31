@@ -14,8 +14,12 @@ import (
 )
 
 func newConfig() (config, error) {
+	byok, err := strconv.ParseBool(firstEnvDefault("SKILL2API_BYOK", "false"))
+	if err != nil {
+		return config{}, errors.New("SKILL2API_BYOK must be true or false")
+	}
 	defaultMode := "periodic"
-	if os.Getenv("SKILL2API_MYNA_URL") != "" {
+	if byok {
 		defaultMode = "http"
 	}
 	runMode := firstEnvDefault("SKILL2API_MODE", defaultMode)
@@ -125,11 +129,7 @@ func newConfig() (config, error) {
 	if runMode != "http" && (err != nil || uploadURL.Scheme == "" || uploadURL.Host == "") {
 		return config{}, errors.New("SKILL2API_UPLOAD_BASE_URL must be an absolute URL")
 	}
-	control, err := newControlPlane(runMode, nodeID, key)
-	if err != nil {
-		return config{}, err
-	}
-	return config{Mode: runMode, control: control,
+	c := config{Mode: runMode,
 		HTTPAddr:     httpAddr,
 		APIKey:       key,
 		FetchOrigins: origins,
@@ -154,7 +154,17 @@ func newConfig() (config, error) {
 		Timeout:           timeout,
 		MaxOutput:         limit,
 		MaxFileBytes:      fileLimit,
-	}, nil
+	}
+	if byok {
+		if err := validateBYOK(c); err != nil {
+			return config{}, err
+		}
+		c.byok, err = loadUserKeyAuth(os.Getenv("SKILL2API_BYOK_PRIVATE_KEY_FILE"))
+		if err != nil {
+			return config{}, err
+		}
+	}
+	return c, nil
 }
 func firstEnvDefault(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {

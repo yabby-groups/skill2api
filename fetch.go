@@ -120,7 +120,7 @@ func (s *service) download(ctx context.Context, v taskStatus, file remoteFile) e
 	return errFetch
 }
 
-func (s *service) fetch(v taskStatus, files []remoteFile, auto bool) {
+func (s *service) fetch(v taskStatus, files []remoteFile, auto bool, env map[string]string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Hour)
 		defer cancel()
@@ -128,7 +128,7 @@ func (s *service) fetch(v taskStatus, files []remoteFile, auto bool) {
 		case s.manager.transfers <- struct{}{}:
 			defer func() { <-s.manager.transfers }()
 		case <-ctx.Done():
-			s.endTransfer(v.RequestID, ctx.Err(), false)
+			s.endTransfer(v.RequestID, ctx.Err(), false, nil)
 			return
 		}
 		var err error
@@ -137,6 +137,6 @@ func (s *service) fetch(v taskStatus, files []remoteFile, auto bool) {
 				break
 			}
 		}
-		s.endTransfer(v.RequestID, err, auto)
+		s.endTransfer(v.RequestID, err, auto, env)
 	}()
 }
