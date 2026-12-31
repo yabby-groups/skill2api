@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"github.com/Lupino/go-periodic/protocol"
 	"net"
 	"net/url"
 	"os"
@@ -14,40 +13,22 @@ import (
 )
 
 func newConfig() (config, error) {
-	byok, err := strconv.ParseBool(firstEnvDefault("SKILL2API_BYOK", "false"))
-	if err != nil {
-		return config{}, errors.New("SKILL2API_BYOK must be true or false")
-	}
-	defaultMode := "periodic"
-	if byok {
-		defaultMode = "http"
-	}
-	runMode := firstEnvDefault("SKILL2API_MODE", defaultMode)
-	if runMode != "http" && runMode != "periodic" && runMode != "both" {
-		return config{}, errors.New("invalid SKILL2API_MODE")
-	}
 	httpAddr := firstEnvDefault("SKILL2API_HTTP_ADDR", "127.0.0.1:8080")
 	key := strings.TrimSpace(os.Getenv("SKILL2API_HTTP_API_KEY"))
 	origins := map[string]bool{}
-	if runMode != "periodic" {
-		host, _, err := net.SplitHostPort(httpAddr)
-		if err != nil {
-			return config{}, err
+	if _, _, err := net.SplitHostPort(httpAddr); err != nil {
+		return config{}, err
+	}
+	for _, raw := range strings.Split(os.Getenv("SKILL2API_FETCH_ALLOWED_ORIGINS"), ",") {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
 		}
-		if key == "" && host != "localhost" && !net.ParseIP(host).IsLoopback() {
-			return config{}, errors.New("SKILL2API_HTTP_API_KEY required outside loopback")
+		u, e := url.Parse(raw)
+		if e != nil || !validFetchURL(u) || u.Path != "" || u.RawQuery != "" {
+			return config{}, errors.New("invalid SKILL2API_FETCH_ALLOWED_ORIGINS")
 		}
-		for _, raw := range strings.Split(os.Getenv("SKILL2API_FETCH_ALLOWED_ORIGINS"), ",") {
-			raw = strings.TrimSpace(raw)
-			if raw == "" {
-				continue
-			}
-			u, e := url.Parse(raw)
-			if e != nil || !validFetchURL(u) || u.Path != "" || u.RawQuery != "" {
-				return config{}, errors.New("invalid SKILL2API_FETCH_ALLOWED_ORIGINS")
-			}
-			origins[origin(u)] = true
-		}
+		origins[origin(u)] = true
 	}
 	root, err := filepath.Abs(strings.TrimSpace(os.Getenv("SKILL2API_OUTPUT_ROOT")))
 	if err != nil || root == "." || strings.TrimSpace(os.Getenv("SKILL2API_OUTPUT_ROOT")) == "" {
@@ -66,14 +47,6 @@ func newConfig() (config, error) {
 	if limit < 1024 {
 		limit = 1024
 	}
-	fileLimit := envInt("SKILL2API_MAX_FILE_BYTES", maxFileBytes)
-	if fileLimit < 1 {
-		fileLimit = maxFileBytes
-	}
-	uploadTimeout := envDuration("SKILL2API_FILE_UPLOAD_TIMEOUT_SECONDS", fileUploadTimeout)
-	if runMode != "http" && uploadTimeout <= 0 {
-		return config{}, errors.New("SKILL2API_FILE_UPLOAD_TIMEOUT_SECONDS must be positive")
-	}
 	noProxy, err := strconv.ParseBool(firstEnvDefault("SKILL2API_CODEX_NO_PROXY", "false"))
 	if err != nil {
 		return config{}, errors.New("SKILL2API_CODEX_NO_PROXY must be true or false")
@@ -83,8 +56,8 @@ func newConfig() (config, error) {
 		return config{}, errors.New("SKILL2API_CODEX_DOCKER must be true or false")
 	}
 	debug, err := strconv.ParseBool(firstEnvDefault("SKILL2API_DEBUG", "false"))
-	if err != nil {
-		return config{}, errors.New("SKILL2API_DEBUG must be true or false")
+	if err != nil || debug {
+		return config{}, errors.New("SKILL2API_DEBUG must be false")
 	}
 	optDir := strings.TrimSpace(os.Getenv("SKILL2API_CODEX_DOCKER_OPT_DIR"))
 	if dockerEnabled && optDir != "" {
@@ -100,12 +73,7 @@ func newConfig() (config, error) {
 			return config{}, errors.New("SKILL2API_CODEX_DOCKER_OPT_DIR must be an existing directory")
 		}
 	}
-	uploadBaseURL := strings.TrimRight(firstEnvDefault("SKILL2API_UPLOAD_BASE_URL", "https://huabot.com"), "/")
-	uploadURL, err := url.ParseRequestURI(uploadBaseURL)
-	if runMode != "http" && (err != nil || uploadURL.Scheme == "" || uploadURL.Host == "") {
-		return config{}, errors.New("SKILL2API_UPLOAD_BASE_URL must be an absolute URL")
-	}
-	c := config{Mode: runMode,
+	c := config{
 		HTTPAddr:          httpAddr,
 		APIKey:            key,
 		FetchOrigins:      origins,
@@ -117,41 +85,15 @@ func newConfig() (config, error) {
 		CodexDockerImage:  firstEnvDefault("SKILL2API_CODEX_DOCKER_IMAGE", "lupino/sandbox-runner:latest"),
 		CodexDockerOptDir: optDir,
 		CodexNoProxy:      noProxy,
-		Debug:             debug,
-		UploadBaseURL:     uploadBaseURL,
-		UploadTimeout:     uploadTimeout,
 		Timeout:           timeout,
 		MaxOutput:         limit,
-		MaxFileBytes:      fileLimit,
 	}
-	if runMode != "http" {
-		c.PeriodicAddr = strings.TrimRight(strings.TrimSpace(os.Getenv("PERIODIC_PORT")), "/")
-		if c.PeriodicAddr == "" {
-			return config{}, errors.New("PERIODIC_PORT is required")
-		}
-		c.NodeID = strings.TrimSpace(os.Getenv("SKILL2API_NODE_ID"))
-		if !validID(c.NodeID) {
-			return config{}, errors.New("SKILL2API_NODE_ID must be a safe non-empty identifier")
-		}
-		c.TaskPrefix = strings.TrimSpace(os.Getenv("TASK_PREFIX"))
-		c.RSA.Mode, err = parseRSAMode(os.Getenv("PERIODIC_RSA_MODE"))
-		if err != nil {
-			return config{}, err
-		}
-		c.RSA.PrivateKeyPath = strings.TrimSpace(os.Getenv("PERIODIC_RSA_PRIVATE_KEY_PATH"))
-		c.RSA.ServerPublicKeyPath = strings.TrimSpace(os.Getenv("PERIODIC_RSA_PUBLIC_KEY_PATH"))
-		if c.RSA.Mode != protocol.ModePlain && (c.RSA.PrivateKeyPath == "" || c.RSA.ServerPublicKeyPath == "") {
-			return config{}, errors.New("generation RSA key paths are required unless plain mode is selected")
-		}
+	if err := validateBYOK(c); err != nil {
+		return config{}, err
 	}
-	if byok {
-		if err := validateBYOK(c); err != nil {
-			return config{}, err
-		}
-		c.byok, err = loadUserKeyAuth(os.Getenv("SKILL2API_BYOK_PRIVATE_KEY_FILE"))
-		if err != nil {
-			return config{}, err
-		}
+	c.byok, err = loadUserKeyAuth(os.Getenv("SKILL2API_BYOK_PRIVATE_KEY_FILE"))
+	if err != nil {
+		return config{}, err
 	}
 	return c, nil
 }
@@ -174,19 +116,4 @@ func envDuration(key string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return time.Duration(n) * time.Second
-}
-func parseRSAMode(raw string) (int, error) {
-	if strings.TrimSpace(raw) == "" {
-		return protocol.ModeAES, nil
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil || n < protocol.ModePlain || n > protocol.ModeAES {
-		return 0, fmt.Errorf("invalid RSA mode: %q", raw)
-	}
-	return n, nil
-}
-func withPrefix(prefix, fn string) string { return strings.TrimSpace(prefix) + fn }
-
-func nodeFunctionName(c config, fn string) string {
-	return withPrefix(c.TaskPrefix, fn) + ":" + c.NodeID
 }

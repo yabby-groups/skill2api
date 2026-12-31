@@ -33,11 +33,9 @@ func (m *taskManager) active(id string) bool {
 }
 
 // submit reserves the canonical ID before starting any I/O or execution.
-func (s *service) submit(req generateRequest, httpTask, auto bool, files []remoteFile) (taskStatus, error) {
+func (s *service) submit(req generateRequest, auto bool, files []remoteFile) (taskStatus, error) {
 	var v taskStatus
-	if httpTask {
-		req.OutputDir = filepath.Join(req.RequestID, "workspace")
-	}
+	req.OutputDir = filepath.Join(req.RequestID, "workspace")
 	if err := validateRequest(req, s.c); err != nil {
 		return v, err
 	}
@@ -50,32 +48,23 @@ func (s *service) submit(req generateRequest, httpTask, auto bool, files []remot
 	if err != nil {
 		return v, err
 	}
-	v = taskStatus{RequestID: req.RequestID, Status: "queued", CreatedAt: nowUTC(), SkillName: req.SkillName, Model: req.Model, OutputDir: req.OutputDir, HTTP: httpTask}
-	if httpTask {
-		if s.c.byok != nil {
-			if req.Environment["OPENAI_API_KEY"] == "" {
-				return taskStatus{}, errors.New("missing model API key")
-			}
-			v.KeyTag = s.c.keyTag(req.RequestID, req.Environment["OPENAI_API_KEY"])
-		}
-		v.Prompt = req.Prompt
-		v.Status = "created"
-		if len(files) > 0 {
-			v.Transferring = true
-		} else if auto {
-			v.Status = "queued"
-		}
+	key := req.Environment["OPENAI_API_KEY"]
+	if key == "" {
+		return v, errors.New("missing model API key")
+	}
+	v = taskStatus{RequestID: req.RequestID, Status: "created", CreatedAt: nowUTC(),
+		SkillName: req.SkillName, Model: req.Model, OutputDir: req.OutputDir,
+		KeyTag: s.c.keyTag(req.RequestID, key), Prompt: req.Prompt, Transferring: len(files) > 0}
+	if !v.Transferring && auto {
+		v.Status = "queued"
 	}
 	if s.manager.active(v.RequestID) {
 		return v, errConflict
 	}
-	if err = s.store.create(v, req.Force); err != nil {
+	if err = s.store.create(v); err != nil {
 		return v, err
 	}
 	req.createdAt = v.CreatedAt
-	if !v.HTTP {
-		scheduleCleanup(s.c, v.RequestID)
-	}
 	if v.Transferring {
 		if !auto {
 			req.Environment = nil
@@ -95,7 +84,7 @@ func (s *service) start(id string, restart bool, instruction string, env map[str
 	if err != nil {
 		return v, err
 	}
-	if st.stopping[id] || !v.HTTP || v.Transferring || s.manager.active(id) || !(v.Status == "created" || restart && (terminalStatus(v.Status) || v.Status == "interrupted")) {
+	if st.stopping[id] || v.Transferring || s.manager.active(id) || !(v.Status == "created" || restart && (terminalStatus(v.Status) || v.Status == "interrupted")) {
 		return v, errConflict
 	}
 	if strings.TrimSpace(instruction) != "" {
@@ -135,7 +124,7 @@ func (s *service) message(id, text string) (taskStatus, error) {
 	if strings.TrimSpace(text) == "" {
 		return v, errors.New("instruction required")
 	}
-	if !v.HTTP || !(v.Status == "created" || v.Status == "queued" || v.Status == "running") {
+	if !(v.Status == "created" || v.Status == "queued" || v.Status == "running") {
 		return v, errConflict
 	}
 	v.enqueue(text)
@@ -154,9 +143,6 @@ func (s *service) resume(req resumeRequest) (taskStatus, error) {
 	v, err := s.claimResume(req, answer, extra)
 	if err != nil || v.Status == "failed" {
 		return v, err
-	}
-	if !v.HTTP {
-		scheduleCleanup(s.c, v.RequestID)
 	}
 	go executeResume(s.store, s.manager, s.c, req, v)
 	return v, nil
@@ -188,7 +174,7 @@ func (s *service) claimResume(req resumeRequest, answer, extra bool) (taskStatus
 	default:
 		return v, errConflict
 	}
-	if v.HTTP && v.SessionID != "" && (answer || extra) {
+	if v.SessionID != "" && (answer || extra) {
 		v.enqueue(req.Answer + req.Instruction)
 	}
 	return st.continueUnlocked(v)

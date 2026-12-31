@@ -15,9 +15,43 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+var testPrivateKey = sync.OnceValues(func() (*rsa.PrivateKey, error) {
+	return rsa.GenerateKey(rand.Reader, 3072)
+})
+
+func configureWorker(t *testing.T) {
+	t.Helper()
+	private, err := testPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "worker.pem")
+	encoded := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(private)})
+	if err := os.WriteFile(path, encoded, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SKILL2API_BYOK_PRIVATE_KEY_FILE", path)
+	t.Setenv("SKILL2API_HTTP_API_KEY", strings.Repeat("a", 32))
+	t.Setenv("SKILL2API_OUTPUT_ROOT", t.TempDir())
+	t.Setenv("SKILL2API_DEBUG", "false")
+	t.Setenv("OPENAI_BASE_URL", "https://example.com/v1")
+}
+
+func testAuthorization(t *testing.T, s *service, method, path, key string, ts int64) string {
+	t.Helper()
+	stamp := strconv.FormatInt(ts, 10)
+	label := []byte("skill2api-v1\n" + stamp + "\n" + method + "\n" + path)
+	ciphertext, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, &s.c.byok.private.PublicKey, []byte(key), label)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "Skill2API-Key " + stamp + "." + base64.RawURLEncoding.EncodeToString(ciphertext)
+}
 
 func TestEncryptedUserKey(t *testing.T) {
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -29,22 +63,9 @@ func TestEncryptedUserKey(t *testing.T) {
 	}))
 	defer provider.Close()
 	s := testService(t)
-	private, err := rsa.GenerateKey(rand.Reader, 3072)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(t.TempDir(), "node.pem")
-	encoded := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(private)})
-	if err = os.WriteFile(path, encoded, 0600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PERIODIC_PORT", "")
-	t.Setenv("SKILL2API_NODE_ID", "")
-	t.Setenv("SKILL2API_MODE", "http")
-	t.Setenv("SKILL2API_BYOK", "true")
-	t.Setenv("SKILL2API_BYOK_PRIVATE_KEY_FILE", path)
-	t.Setenv("SKILL2API_HTTP_API_KEY", strings.Repeat("a", 32))
+	configureWorker(t)
 	t.Setenv("SKILL2API_OUTPUT_ROOT", s.store.root)
+	var err error
 	t.Setenv("SKILL2API_SKILLS_DIR", s.c.SkillsDir)
 	t.Setenv("SKILL2API_DEBUG", "true")
 	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
@@ -69,13 +90,7 @@ echo '{"type":"turn.completed"}'
 		t.Fatal(err)
 	}
 	seal := func(method, path, key string, ts int64) string {
-		stamp := strconv.FormatInt(ts, 10)
-		label := []byte("skill2api-v1\n" + stamp + "\n" + method + "\n" + path)
-		ciphertext, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, &private.PublicKey, []byte(key), label)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return "Skill2API-Key " + stamp + "." + base64.RawURLEncoding.EncodeToString(ciphertext)
+		return testAuthorization(t, s, method, path, key, ts)
 	}
 	do := func(method, path, credential, body string, code int) string {
 		t.Helper()
@@ -98,6 +113,8 @@ echo '{"type":"turn.completed"}'
 	const body = `{"skill_name":"demo","prompt":"test"}`
 	now := time.Now().Unix()
 	do("POST", tasks, "Bearer user-test-key", body, 401)
+	do("POST", tasks, "Bearer "+s.c.APIKey, body, 403)
+	do("POST", tasks, seal("POST", tasks, "user-test-key", now), `{"request_id":"custom","skill_name":"demo","prompt":"test"}`, 400)
 	do("POST", tasks, seal("POST", tasks, "bad-key", now), body, 401)
 	do("POST", tasks, seal("POST", tasks, "user-test-key", now-100), body, 401)
 	do("POST", tasks, seal("GET", tasks, "user-test-key", now), body, 401)
@@ -141,11 +158,11 @@ func TestHTTPRetentionAndBusyDeletion(t *testing.T) {
 	deadline := finished.Add(24 * time.Hour)
 	for _, status := range []string{"created", "interrupted", "waiting_for_input", "succeeded", "terminated", "failed", "queued", "running"} {
 		id := "test-" + status
-		v := taskStatus{RequestID: id, HTTP: true, CreatedAt: nowUTC(), Status: status, OutputDir: filepath.Join(s.store.root, id, "workspace")}
+		v := taskStatus{RequestID: id, KeyTag: s.c.keyTag(id, "user-test-key"), CreatedAt: nowUTC(), Status: status, OutputDir: filepath.Join(s.store.root, id, "workspace")}
 		if terminalStatus(status) {
 			v.FinishedAt = finished.Format(time.RFC3339Nano)
 		}
-		if err := s.store.create(v, false); err != nil {
+		if err := s.store.create(v); err != nil {
 			t.Fatal(err)
 		}
 		if !terminalStatus(status) {

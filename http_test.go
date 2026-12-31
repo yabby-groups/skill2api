@@ -16,14 +16,9 @@ import (
 )
 
 func TestHTTPCleanupConfig(t *testing.T) {
-	t.Setenv("SKILL2API_MODE", "http")
-	t.Setenv("SKILL2API_OUTPUT_ROOT", t.TempDir())
+	configureWorker(t)
 	t.Setenv("SKILL2API_HTTP_ADDR", "")
-	t.Setenv("SKILL2API_HTTP_API_KEY", "")
 	t.Setenv("SKILL2API_CODEX_TIMEOUT_SECONDS", "")
-	t.Setenv("PERIODIC_PORT", "")
-	t.Setenv("SKILL2API_NODE_ID", "")
-	t.Setenv("PERIODIC_RSA_MODE", "unused")
 	if c, err := newConfig(); err != nil || c.Timeout != 6*time.Hour || c.HTTPAddr != "127.0.0.1:8080" {
 		t.Fatalf("http config: %v", err)
 	}
@@ -33,23 +28,33 @@ func TestHTTPCleanupConfig(t *testing.T) {
 	}
 	t.Setenv("SKILL2API_CODEX_TIMEOUT_SECONDS", "21600")
 	t.Setenv("SKILL2API_HTTP_ADDR", ":8080")
+	t.Setenv("SKILL2API_HTTP_API_KEY", "")
 	if _, err := newConfig(); err == nil {
 		t.Fatal("external listener without authentication")
 	}
-	t.Setenv("SKILL2API_HTTP_API_KEY", "local-test")
-	t.Setenv("SKILL2API_MODE", "both")
-	t.Setenv("PERIODIC_PORT", "unix://"+filepath.Join(t.TempDir(), "periodic.sock"))
-	t.Setenv("SKILL2API_NODE_ID", "node-a")
-	t.Setenv("PERIODIC_RSA_MODE", "0")
-	if _, err := newConfig(); err != nil {
-		t.Fatal("unavailable Periodic disabled HTTP")
+	t.Setenv("SKILL2API_HTTP_API_KEY", strings.Repeat("a", 32))
+	t.Setenv("SKILL2API_BYOK_PRIVATE_KEY_FILE", "")
+	if _, err := newConfig(); err == nil {
+		t.Fatal("accepted missing private key")
+	}
+}
+
+func submitTest(t *testing.T, s *service, id, prompt string, auto bool) {
+	t.Helper()
+	_, err := s.submit(generateRequest{RequestID: id, SkillName: "demo", Prompt: prompt, Environment: modelEnvironment("user-test-key")}, auto, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
 func testService(t *testing.T) *service {
 	c, _ := testConfig(t)
 	c.APIKey = "local-test"
-	c.Mode = "http"
+	private, err := testPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.byok = &userKeyAuth{private: private, seen: make(map[[32]byte]int64)}
 	st := newStatusStore(c)
 	t.Cleanup(func() {
 		st.mu.Lock()
@@ -65,7 +70,7 @@ func testService(t *testing.T) *service {
 func request(t *testing.T, s *service, method, path, body string, code int) string {
 	t.Helper()
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
-	r.Header.Set("Authorization", "Bearer "+s.c.APIKey)
+	r.Header.Set("Authorization", testAuthorization(t, s, method, r.URL.RequestURI(), "user-test-key", time.Now().Unix()))
 	w := httptest.NewRecorder()
 	s.routes().ServeHTTP(w, r)
 	if w.Code != code {
@@ -89,7 +94,6 @@ func waitFor(t *testing.T, s *service, id, status string) taskStatus {
 
 func TestHTTPStructuredTurns(t *testing.T) {
 	s := testService(t)
-	s.c.Debug = true
 	s.c.CodexBin = filepath.Join(s.store.root, "fake")
 	script := `#!/bin/sh
 cat >/dev/null
@@ -107,9 +111,7 @@ echo '{"type":"turn.completed"}'
 	if err := os.WriteFile(s.c.CodexBin, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	create := `{"request_id":"one","skill_name":"demo","prompt":"private prompt\nSKILL2API_INPUT_REQUIRED","auto_start":true}`
-	request(t, s, "POST", "/v1/tasks", create, 202)
-	request(t, s, "POST", "/v1/tasks", create, 409)
+	submitTest(t, s, "one", "private prompt\nSKILL2API_INPUT_REQUIRED", true)
 	v := waitFor(t, s, "one", "waiting_for_input")
 	if v.Question != "Next?" {
 		t.Fatal("input marker lost to log redaction")
@@ -149,7 +151,7 @@ func TestHTTPFileBoundary(t *testing.T) {
 	if r.Code != 401 {
 		t.Fatal("authentication bypass")
 	}
-	request(t, s, "POST", "/v1/tasks", `{"request_id":"one","skill_name":"demo","prompt":"test"}`, 202)
+	submitTest(t, s, "one", "Run", false)
 	v, _ := s.lookup("one")
 	if err := s.saveInput(v, "数据.xlsx", bytes.NewBufferString("test"), 4); err != nil {
 		t.Fatal(err)
@@ -190,7 +192,7 @@ func TestFetchRedirectGuard(t *testing.T) {
 	allowed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, blocked.URL, 302) }))
 	defer allowed.Close()
 	s.c.FetchOrigins = map[string]bool{allowed.URL: true}
-	_, err := s.submit(generateRequest{RequestID: "one", SkillName: "demo", Prompt: "test"}, true, true, []remoteFile{{URL: allowed.URL + "?sig=private", Name: "test"}})
+	_, err := s.submit(generateRequest{RequestID: "one", SkillName: "demo", Prompt: "test", Environment: modelEnvironment("user-test-key")}, true, []remoteFile{{URL: allowed.URL + "?sig=private", Name: "test"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +220,7 @@ esac
 	if err := os.WriteFile(s.c.CodexDockerBin, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	request(t, s, "POST", "/v1/tasks", `{"request_id":"job","skill_name":"demo","prompt":"Run","auto_start":true}`, 202)
+	submitTest(t, s, "job", "Run", true)
 	v := waitFor(t, s, "job", "interrupted")
 	if v.FinishedAt != "" || v.SessionID != "thread-1" {
 		t.Fatalf("unexpected interrupted task: %+v", v)
@@ -234,9 +236,9 @@ esac
 
 func TestWaitingWithoutSessionFailsOnAnswer(t *testing.T) {
 	s := testService(t)
-	v := taskStatus{RequestID: "job", Status: "waiting_for_input", Question: "Next?", HTTP: true,
+	v := taskStatus{RequestID: "job", Status: "waiting_for_input", Question: "Next?", KeyTag: s.c.keyTag("job", "user-test-key"),
 		OutputDir: filepath.Join(s.store.root, "job", "workspace")}
-	if err := s.store.create(v, false); err != nil {
+	if err := s.store.create(v); err != nil {
 		t.Fatal(err)
 	}
 	request(t, s, "POST", "/v1/tasks/job/resume", `{"answer":"yes"}`, 202)
@@ -254,8 +256,8 @@ func TestFileListingFailureFailsTask(t *testing.T) {
 	if err := os.WriteFile(s.c.CodexBin, []byte("#!/bin/sh\ncat >/dev/null\nmv \"$TEST_WORKSPACE\" \"$TEST_WORKSPACE.moved\"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	v := taskStatus{RequestID: "job", HTTP: true, OutputDir: workspace, Status: "queued", SkillName: "demo"}
-	if err := s.store.create(v, false); err != nil {
+	v := taskStatus{RequestID: "job", KeyTag: s.c.keyTag("job", "user-test-key"), OutputDir: workspace, Status: "queued", SkillName: "demo"}
+	if err := s.store.create(v); err != nil {
 		t.Fatal(err)
 	}
 	execute(s.store, s.manager, s.c, generateRequest{RequestID: "job", SkillName: "demo", OutputDir: workspace})
@@ -274,7 +276,7 @@ func cleanupTimer(st *statusStore, id string) *time.Timer {
 func TestHTTPLocalCleanup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := testService(t)
-		request(t, s, "POST", "/v1/tasks", `{"request_id":"job","skill_name":"demo","prompt":"Run"}`, 202)
+		submitTest(t, s, "job", "Run", false)
 		timer := cleanupTimer(s.store, "job")
 		if timer == nil {
 			t.Fatal("missing local timer")
@@ -310,7 +312,7 @@ func TestHTTPCleanupAfterRestart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := testService(t)
 		for id, age := range map[string]time.Duration{"expired": 25, "recent": 23, "resume": 23} {
-			v := taskStatus{RequestID: id, HTTP: true, Status: "succeeded", SessionID: "thread",
+			v := taskStatus{RequestID: id, KeyTag: s.c.keyTag(id, "user-test-key"), Status: "succeeded", SessionID: "thread",
 				FinishedAt: time.Now().Add(-age * time.Hour).Format(time.RFC3339Nano),
 				OutputDir:  filepath.Join(s.store.root, id, "workspace")}
 			if err := os.MkdirAll(v.OutputDir, 0700); err != nil {
@@ -328,7 +330,7 @@ func TestHTTPCleanupAfterRestart(t *testing.T) {
 			t.Fatal("overdue task survived restart")
 		}
 		before := cleanupTimer(s.store, "resume")
-		if _, err := s.store.claimSucceeded("resume"); err != nil || before == nil || cleanupTimer(s.store, "resume") == before {
+		if _, err := s.claimResume(resumeRequest{RequestID: "resume", Instruction: "continue"}, false, true); err != nil || before == nil || cleanupTimer(s.store, "resume") == before {
 			t.Fatal("resume did not replace the timer", err)
 		}
 		time.Sleep(time.Hour)
@@ -339,7 +341,7 @@ func TestHTTPCleanupAfterRestart(t *testing.T) {
 		if _, err := s.lookup("resume"); err != nil {
 			t.Fatal(err)
 		}
-		request(t, s, "POST", "/v1/tasks", `{"request_id":"draft","skill_name":"demo","prompt":"Run"}`, 202)
+		submitTest(t, s, "draft", "Run", false)
 		request(t, s, "DELETE", "/v1/tasks/draft", "", 200)
 		if cleanupTimer(s.store, "draft") != nil {
 			t.Fatal("manual deletion left a timer")

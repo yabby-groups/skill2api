@@ -49,24 +49,22 @@ func runTurns(st *statusStore, m *taskManager, c config, v taskStatus, req gener
 	for {
 		result := v
 		result.Messages = append([]taskMessage(nil), v.Messages...)
-		if v.HTTP {
-			c.logDir = filepath.Dir(v.OutputDir)
-			var extra []string
-			for _, msg := range v.Messages {
-				if msg.State == "pending" {
-					extra = append(extra, msg.Text)
-				}
+		c.logDir = filepath.Dir(v.OutputDir)
+		var extra []string
+		for _, msg := range v.Messages {
+			if msg.State == "pending" {
+				extra = append(extra, msg.Text)
 			}
-			if resume == nil {
-				req.Prompt = v.Prompt + "\n\nUse inputs/ for input files, outputs/ for deliverables and work/ for temporary files. Preserve existing files.\n" + strings.Join(extra, "\n")
-			} else {
-				if resume.Answer != "" && len(extra) > 0 {
-					extra = extra[:len(extra)-1]
-				}
-				resume.Instruction = strings.Join(extra, "\n")
-			}
-			c.stream = newStream(st, v, c)
 		}
+		if resume == nil {
+			req.Prompt = v.Prompt + "\n\nUse inputs/ for input files, outputs/ for deliverables and work/ for temporary files. Preserve existing files.\n" + strings.Join(extra, "\n")
+		} else {
+			if resume.Answer != "" && len(extra) > 0 {
+				extra = extra[:len(extra)-1]
+			}
+			resume.Instruction = strings.Join(extra, "\n")
+		}
+		c.stream = newStream(st, v, c)
 		log.Printf("event=skill2api_state request_id=%s status=running", id)
 		runTurn(ctx, st, c, &result, req, resume)
 		st.mu.Lock()
@@ -116,25 +114,23 @@ func runTurn(parent context.Context, st *statusStore, c config, v *taskStatus, r
 	if c.logDir != "" {
 		dir = c.logDir
 	}
-	if v.HTTP {
-		before := workspaceSnapshot(v.OutputDir)
-		defer func() {
-			after := workspaceSnapshot(v.OutputDir)
-			for name, stamp := range after {
-				if before[name] != stamp {
-					c.stream.emit("file", fields{"path": c.stream.clean(name), "change": "written", "size": stamp.size})
-				}
-				delete(before, name)
+	before := workspaceSnapshot(v.OutputDir)
+	defer func() {
+		after := workspaceSnapshot(v.OutputDir)
+		for name, stamp := range after {
+			if before[name] != stamp {
+				c.stream.emit("file", fields{"path": c.stream.clean(name), "change": "written", "size": stamp.size})
 			}
-			for name := range before {
-				c.stream.emit("file", fields{"path": c.stream.clean(name), "change": "removed"})
-			}
-		}()
-	}
+			delete(before, name)
+		}
+		for name := range before {
+			c.stream.emit("file", fields{"path": c.stream.clean(name), "change": "removed"})
+		}
+	}()
 	err := os.MkdirAll(v.OutputDir, 0750)
 	var stderr string
 	var offset int64
-	if err == nil && (resume != nil || v.HTTP) {
+	if err == nil {
 		offset, err = outputLogSize(filepath.Join(dir, stdoutLogName))
 	}
 	if err == nil && resume == nil {

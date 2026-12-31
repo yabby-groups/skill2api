@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/Lupino/go-periodic"
 	"log"
 	"os"
 	"path/filepath"
@@ -13,23 +12,10 @@ import (
 )
 
 func newStatusStore(c config) *statusStore {
-	s := &statusStore{root: c.OutputRoot}
-	if c.Mode != "periodic" {
-		s.httpTimers = make(map[string]*time.Timer)
-	}
-	return s
+	return &statusStore{root: c.OutputRoot, httpTimers: make(map[string]*time.Timer)}
 }
 
 func (s *statusStore) path(id string) string { return filepath.Join(s.root, id, "status.json") }
-func (s *statusStore) deliveryDir(id string) string {
-	return filepath.Join(s.root, id, ".skill2api-deliveries")
-}
-func (s *statusStore) deliveryPath(requestID, deliveryID string) string {
-	return filepath.Join(s.deliveryDir(requestID), deliveryID+".json")
-}
-func (s *statusStore) deliveryKeyPath(requestID, fileKey string) string {
-	return filepath.Join(s.deliveryDir(requestID), "key-"+fileKey+".json")
-}
 func (s *statusStore) read(id string) (taskStatus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -76,172 +62,39 @@ func (s *statusStore) writeUnlocked(v taskStatus) error {
 	if err != nil {
 		return err
 	}
-	var prev taskStatus
-	if v.HTTP {
-		prev, _ = s.readUnlocked(v.RequestID)
-	}
+	prev, _ := s.readUnlocked(v.RequestID)
 	if err := os.Rename(name, s.path(v.RequestID)); err != nil {
 		return err
 	}
-	if v.HTTP {
-		s.transitions(prev, v)
-	}
+	s.transitions(prev, v)
 	return nil
 }
 
-func readDeliveryFile(path string) (fileDeliveryStatus, error) {
-	var out fileDeliveryStatus
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return out, err
-	}
-	if err := json.Unmarshal(data, &out); err != nil {
-		return out, fmt.Errorf("invalid file delivery status: %w", err)
-	}
-	return out, nil
-}
-
-func writeDeliveryFile(path string, value fileDeliveryStatus) error {
-	value.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".delivery-*.tmp")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	defer os.Remove(name)
-	if err = tmp.Chmod(0600); err == nil {
-		_, err = tmp.Write(data)
-	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(name, path)
-}
-
-func (s *statusStore) startDelivery(value fileDeliveryStatus) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	keyPath := s.deliveryKeyPath(value.RequestID, value.FileKey)
-	if current, err := readDeliveryFile(keyPath); err == nil &&
-		(current.Status == "queued" || current.Status == "running") {
-		value.Status = current.Status
-		value.SharedDeliveryID = current.DeliveryID
-		value.File = current.File
-		value.URL = current.URL
-		value.Error = current.Error
-		value.Attempts = current.Attempts
-		return false, writeDeliveryFile(s.deliveryPath(value.RequestID, value.DeliveryID), value)
-	}
-	// Completed uploads must pass through the remote resolver again: temporary
-	// files can expire independently of this worker's persisted delivery state.
-	if err := writeDeliveryFile(s.deliveryPath(value.RequestID, value.DeliveryID), value); err != nil {
-		return false, err
-	}
-	return true, writeDeliveryFile(keyPath, value)
-}
-
-func (s *statusStore) finishDelivery(value fileDeliveryStatus) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := writeDeliveryFile(s.deliveryPath(value.RequestID, value.DeliveryID), value); err != nil {
-		return err
-	}
-	return writeDeliveryFile(s.deliveryKeyPath(value.RequestID, value.FileKey), value)
-}
-
-func (s *statusStore) readDelivery(requestID, deliveryID string) (fileDeliveryStatus, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	value, err := readDeliveryFile(s.deliveryPath(requestID, deliveryID))
-	if err != nil || value.SharedDeliveryID == "" {
-		return value, err
-	}
-	shared, err := readDeliveryFile(s.deliveryKeyPath(requestID, value.FileKey))
-	if err != nil {
-		return value, err
-	}
-	shared.DeliveryID = deliveryID
-	shared.SharedDeliveryID = value.SharedDeliveryID
-	shared.FilePath = value.FilePath
-	return shared, nil
-}
-
-func (s *statusStore) create(v taskStatus, force bool) error {
+func (s *statusStore) create(v taskStatus) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopping[v.RequestID] {
 		return errConflict
 	}
-	if existing, err := s.readUnlocked(v.RequestID); err == nil {
-		if existing.HTTP || !force || existing.Status == "queued" || existing.Status == "running" || existing.Status == "interrupted" {
+	dir := filepath.Join(s.root, v.RequestID)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		if os.IsExist(err) {
 			return errDuplicate
 		}
+		return err
 	}
-	if v.HTTP {
-		dir := filepath.Join(s.root, v.RequestID)
-		if err := os.Mkdir(dir, 0700); err != nil {
-			if os.IsExist(err) {
-				return errDuplicate
-			}
-			return err
-		}
-		for _, d := range []string{"inputs", "outputs", "work"} {
-			if err := os.MkdirAll(filepath.Join(v.OutputDir, d), 0700); err != nil {
-				os.RemoveAll(dir)
-				return err
-			}
-		}
-		if err := s.writeUnlocked(v); err != nil {
+	for _, d := range []string{"inputs", "outputs", "work"} {
+		if err := os.MkdirAll(filepath.Join(v.OutputDir, d), 0700); err != nil {
 			os.RemoveAll(dir)
 			return err
 		}
-		s.scheduleHTTPUnlocked(v.RequestID, retentionAge)
-		return nil
 	}
-	return s.writeUnlocked(v)
-}
-
-func (s *statusStore) claimWaiting(id string) (taskStatus, error) {
-	return s.claimContinuation(id, "waiting_for_input")
-}
-
-func (s *statusStore) claimInterrupted(id string) (taskStatus, error) {
-	return s.claimContinuation(id, "interrupted")
-}
-
-func (s *statusStore) claimSucceeded(id string) (taskStatus, error) {
-	return s.claimContinuation(id, "succeeded")
-}
-
-func (s *statusStore) claimFailed(id string) (taskStatus, error) {
-	return s.claimContinuation(id, "failed")
-}
-
-func (s *statusStore) claimTerminated(id string) (taskStatus, error) {
-	return s.claimContinuation(id, "terminated")
-}
-
-func (s *statusStore) claimContinuation(id, expectedStatus string) (taskStatus, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	v, err := s.readUnlocked(id)
-	if err != nil {
-		return taskStatus{}, err
+	if err := s.writeUnlocked(v); err != nil {
+		os.RemoveAll(dir)
+		return err
 	}
-	if v.Status != expectedStatus {
-		return v, fmt.Errorf("request is not %s", expectedStatus)
-	}
-	return s.continueUnlocked(v)
+	s.scheduleHTTPUnlocked(v.RequestID, retentionAge)
+	return nil
 }
 
 func (s *statusStore) continueUnlocked(v taskStatus) (taskStatus, error) {
@@ -258,13 +111,11 @@ func (s *statusStore) continueUnlocked(v taskStatus) (taskStatus, error) {
 		v.StartedAt = nowUTC()
 	}
 	v.Status = "running"
-	v.FinishedAt, v.Error, v.Question, v.Options, v.Phase, v.Stdout, v.Stderr = "", "", "", nil, "", "", ""
+	v.FinishedAt, v.Error, v.Question, v.Options, v.Phase = "", "", "", nil, ""
 	if err := s.writeUnlocked(v); err != nil {
 		return taskStatus{}, err
 	}
-	if v.HTTP {
-		s.scheduleHTTPUnlocked(v.RequestID, retentionAge)
-	}
+	s.scheduleHTTPUnlocked(v.RequestID, retentionAge)
 	return v, nil
 }
 
@@ -303,25 +154,6 @@ func (s *statusStore) claimQueued(id, createdAt string) (taskStatus, error) {
 	return v, nil
 }
 
-// writeFromRunning applies an execution result only while this attempt owns the request.
-func (s *statusStore) writeFromRunning(v taskStatus) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	current, err := s.readUnlocked(v.RequestID)
-	if err != nil {
-		return false, err
-	}
-	if current.Status != "running" || current.StartedAt != v.StartedAt {
-		return false, nil
-	}
-	return true, s.writeUnlocked(v)
-}
-
-func (s *statusStore) terminate(id string) (taskStatus, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.terminateUnlocked(id)
-}
 func (s *statusStore) terminateUnlocked(id string) (taskStatus, error) {
 	v, err := s.readUnlocked(id)
 	if err != nil {
@@ -347,28 +179,6 @@ func (s *statusStore) terminateUnlocked(id string) (taskStatus, error) {
 
 func terminalStatus(status string) bool {
 	return status == "succeeded" || status == "failed" || status == "terminated"
-}
-
-type cleanupSubmitter func(string, string, map[string]interface{}) error
-
-func submitCleanupAt(submit cleanupSubmitter, c config, requestID string, startedAt time.Time) error {
-	return submit(nodeFunctionName(c, cleanupFunc), requestID, map[string]interface{}{
-		"schedat": startedAt.Add(retentionAge).Unix(),
-	})
-}
-
-func scheduleCleanup(c config, requestID string) {
-	client := periodic.NewClient()
-	if err := connectPeriodic(client, c.PeriodicAddr, c.RSA); err != nil {
-		log.Printf("event=skill2api_cleanup request_id=%s result=schedule_connect_failed error=%q", requestID, err)
-		return
-	}
-	defer client.Close()
-	if err := submitCleanupAt(client.SubmitJob, c, requestID, time.Now().UTC()); err != nil {
-		log.Printf("event=skill2api_cleanup request_id=%s result=schedule_failed error=%q", requestID, err)
-		return
-	}
-	log.Printf("event=skill2api_cleanup request_id=%s result=scheduled", requestID)
 }
 
 // Only the current timer may delete or reschedule a task. Stop alone cannot
@@ -440,14 +250,7 @@ func (s *statusStore) cleanUnlocked(c config, id string, now time.Time, manual b
 		result.Status, result.Error = "failed", "invalid task status"
 		return result
 	}
-	dir := filepath.Join(s.root, id)
-	if manual && !v.HTTP {
-		result.Status = "skipped"
-		return result
-	}
-	if v.HTTP {
-		dir = filepath.Join(dir, "workspace")
-	}
+	dir := filepath.Join(s.root, id, "workspace")
 	if s.stopping[id] || v.Transferring || s.readers[id] > 0 ||
 		v.Status == "running" || v.Status == "queued" || !manual && !terminalStatus(v.Status) {
 		result.Status, result.Error = "deferred", "request is not terminal"

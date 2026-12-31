@@ -1,11 +1,9 @@
 # Skill2API 在 qcloud 上的部署
 
-2026-12-31 已核对线上 Worker 的版本标记为 `646e4bf`，运行目录为
-`~/skill2api`，使用 `screen` 会话 `skill2api` 和现有的 `start.sh`。
-Worker 健康检查和 Myna 公钥接口均返回 200，发现接口发布的 IP、端口和公钥与 Worker 一致。
+Worker 在 `~/skill2api` 下运行，使用 `screen` 会话 `skill2api` 和 `start.sh`。
 
 客户端通过 HTTPS 向 Myna 获取地址和公钥，随后直接访问 Worker 的 IP 和 TCP 18080。
-HTTP 模式无需 `periodicd`、`PERIODIC_*`、节点 ID 或节点注册。RSA 只保护 API Key，
+RSA 只保护 API Key，
 文件、提示词和结果仍通过明文 HTTP 传输。安全组应限制客户端来源 IP。
 
 ## 日常升级
@@ -68,8 +66,6 @@ chmod 600 worker.pem .env
 更换它会导致已有任务无法访问。用户自己的模型 API Key 由客户端提供。其余配置如下，镜像按服务器实际安装版本填写。
 
 ```bash
-export SKILL2API_MODE=http
-export SKILL2API_BYOK=true
 export SKILL2API_BYOK_PRIVATE_KEY_FILE="$PWD/worker.pem"
 export SKILL2API_HTTP_ADDR=0.0.0.0:18080
 export SKILL2API_OUTPUT_ROOT="$PWD/output"

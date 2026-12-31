@@ -34,10 +34,7 @@ func (c config) keyTag(id, key string) string {
 }
 
 func (c config) ownsTask(v taskStatus, key string) bool {
-	if v.KeyTag == "" {
-		return key == ""
-	}
-	return c.byok != nil && key != "" && hmac.Equal([]byte(v.KeyTag), []byte(c.keyTag(v.RequestID, key)))
+	return v.KeyTag != "" && key != "" && hmac.Equal([]byte(v.KeyTag), []byte(c.keyTag(v.RequestID, key)))
 }
 
 func newUserTaskID() string {
@@ -58,8 +55,8 @@ func providerURL() string {
 }
 
 func validateBYOK(c config) error {
-	if c.Mode != "http" || c.Debug || len(c.APIKey) < 32 {
-		return errors.New("SKILL2API_BYOK requires standalone HTTP, debug off and a private SKILL2API_HTTP_API_KEY of at least 32 characters")
+	if len(c.APIKey) < 32 {
+		return errors.New("SKILL2API_HTTP_API_KEY must contain at least 32 characters")
 	}
 	u, err := url.Parse(providerURL())
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||

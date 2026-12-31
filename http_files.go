@@ -160,7 +160,7 @@ func (s *service) beginTransfer(id string) (taskStatus, error) {
 	if err != nil {
 		return v, err
 	}
-	if st.stopping[id] || !v.HTTP || v.Transferring || v.Status == "running" || v.Status == "queued" || s.manager.active(id) {
+	if st.stopping[id] || v.Transferring || v.Status == "running" || v.Status == "queued" || s.manager.active(id) {
 		return v, errConflict
 	}
 	v.Transferring = true

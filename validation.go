@@ -218,10 +218,10 @@ func (s *statusStore) recoverRunning() error {
 			continue
 		}
 		v, err := s.read(entry.Name())
-		if err != nil || v.RequestID != entry.Name() {
+		if err != nil || v.RequestID != entry.Name() || v.KeyTag == "" || !validID(v.RequestID) {
 			continue
 		}
-		if v.HTTP && v.Transferring {
+		if v.Transferring {
 			clearInterruptedUploads(s.root, v)
 			v.Transferring = false
 			v.TransferError = "transfer interrupted"
@@ -229,7 +229,7 @@ func (s *statusStore) recoverRunning() error {
 				return err
 			}
 		}
-		if v.Status == "running" || v.HTTP && v.Status == "queued" {
+		if v.Status == "running" || v.Status == "queued" {
 			v.setPending("failed")
 			v.Error = "worker interrupted"
 			if v.SessionID != "" {
@@ -244,7 +244,7 @@ func (s *statusStore) recoverRunning() error {
 				return err
 			}
 		}
-		if v.HTTP && s.httpTimers != nil && validID(v.RequestID) {
+		if s.httpTimers != nil {
 			stamp := v.CreatedAt
 			if terminalStatus(v.Status) {
 				stamp = v.FinishedAt

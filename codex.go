@@ -190,9 +190,6 @@ func runCodexCommandSkills(ctx context.Context, c config, requestID, outputDir s
 	if err != nil {
 		return "", "", "", err
 	}
-	if c.Debug {
-		redactions = nil
-	}
 	if !appendLogs {
 		stdoutOffset, stderrOffset = 0, 0
 	}
@@ -228,8 +225,8 @@ func runCodexCommandSkills(ctx context.Context, c config, requestID, outputDir s
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
-	stdoutWriter := &redactingLogWriter{file: stdoutLog, stream: c.stream, stdout: true, onSessionID: onSessionID, redactions: redactions, redact: !c.Debug}
-	stderrWriter := &redactingLogWriter{file: stderrLog, stream: c.stream, redactions: redactions, redact: !c.Debug, onSessionID: onSessionID}
+	stdoutWriter := &redactingLogWriter{file: stdoutLog, stream: c.stream, stdout: true, onSessionID: onSessionID, redactions: redactions}
+	stderrWriter := &redactingLogWriter{file: stderrLog, stream: c.stream, redactions: redactions, onSessionID: onSessionID}
 	cmd.Stdout, cmd.Stderr = stdoutWriter, stderrWriter
 	err = cmd.Start()
 	if err == nil {
@@ -287,11 +284,6 @@ func codexRequestEnvironment(c config, values map[string]string) map[string]stri
 		if _, provided := merged["UV_PROJECT_ENVIRONMENT"]; !provided {
 			if value, ok := os.LookupEnv("UV_PROJECT_ENVIRONMENT"); ok {
 				merged["UV_PROJECT_ENVIRONMENT"] = value
-			}
-		}
-		if _, provided := merged["OPENAI_API_KEY"]; !provided {
-			if value, ok := os.LookupEnv("OPENAI_API_KEY"); ok {
-				merged["OPENAI_API_KEY"] = value
 			}
 		}
 	}
@@ -409,12 +401,10 @@ func newCodexCommandSkills(ctx context.Context, c config, requestID, outputDir s
 			nativeEnvironment[key] = value
 		}
 		nativeEnvironment["HOME"] = home
-		if c.byok != nil {
-			// Shared CLI login state must never override the task owner's provider.
-			nativeEnvironment["CODEX_HOME"] = filepath.Join(home, ".codex")
-			if err := prepareProviderHome(home, environment["OPENAI_BASE_URL"], false); err != nil {
-				return nil, c.CodexBin, err
-			}
+		// Shared CLI login state must never override the task owner's provider.
+		nativeEnvironment["CODEX_HOME"] = filepath.Join(home, ".codex")
+		if err := prepareProviderHome(home, environment["OPENAI_BASE_URL"], false); err != nil {
+			return nil, c.CodexBin, err
 		}
 		cmd.Env = codexEnvironment(os.Environ(), nativeEnvironment, c.CodexNoProxy)
 		return cmd, c.CodexBin, nil
@@ -494,7 +484,7 @@ func codexEnvironment(environ []string, overrides map[string]string, noProxy boo
 	for _, pair := range environ {
 		k, _, _ := strings.Cut(pair, "=")
 		switch k {
-		case "SKILL2API_BYOK_PRIVATE_KEY_FILE", "SKILL2API_USER_API_KEY", "SKILL2API_HTTP_API_KEY",
+		case "OPENAI_API_KEY", "SKILL2API_BYOK_PRIVATE_KEY_FILE", "SKILL2API_USER_API_KEY", "SKILL2API_HTTP_API_KEY",
 			"CODEX_THREAD_ID", "CODEX_SESSION_ID":
 			continue
 		}
@@ -559,7 +549,6 @@ type redactingLogWriter struct {
 	stdout, skipping bool
 	file             *os.File
 	redactions       []string
-	redact           bool
 	pending          []byte
 	sessionID        string
 	onSessionID      func(string)
@@ -631,13 +620,10 @@ func (w *redactingLogWriter) writeLine(line []byte) error {
 			w.stream.emit("warning", fields{"message": "Codex stderr warning"})
 		}
 	}
-	if w.redact {
-		for _, redaction := range w.redactions {
-			text = strings.ReplaceAll(text, redaction, "[redacted]")
-		}
-		text = redactSessionID(text)
+	for _, redaction := range w.redactions {
+		text = strings.ReplaceAll(text, redaction, "[redacted]")
 	}
-	_, err := w.file.WriteString(text)
+	_, err := w.file.WriteString(redactSessionID(text))
 	return err
 }
 

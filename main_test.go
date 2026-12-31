@@ -1,14 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,47 +24,7 @@ func testConfig(t *testing.T) (config, string) {
 	if err := os.WriteFile(filepath.Join(skills, "demo", "SKILL.md"), []byte("make an API"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	return config{OutputRoot: root, SkillsDir: skills, CodexBin: "codex", NodeID: "node-a", Timeout: time.Second, MaxOutput: 16, MaxFileBytes: 1024}, root
-}
-
-func TestReadTaskFileReturnsBinaryAndAllowsInternalFiles(t *testing.T) {
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "image.bin"), []byte{0, 1, 2, 255}, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "status.json"), []byte(`{"status":"running"}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	for path, want := range map[string][]byte{
-		"image.bin":   {0, 1, 2, 255},
-		"status.json": []byte(`{"status":"running"}`),
-	} {
-		got, err := readTaskFile(root, path, 1024)
-		if err != nil || !bytes.Equal(got, want) {
-			t.Fatalf("readTaskFile(%q) = %v, %v; want %v, nil", path, got, err, want)
-		}
-	}
-}
-
-func TestReadTaskFileRejectsUnsafeAndOversizedPaths(t *testing.T) {
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "large.bin"), []byte("12345"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{"", ".", "..", "../escape", filepath.Join(string(filepath.Separator), "tmp", "escape")} {
-		if _, err := readTaskFile(root, path, 1024); err == nil {
-			t.Fatalf("unsafe path %q was accepted", path)
-		}
-	}
-	if _, err := readTaskFile(root, "large.bin", 4); err == nil {
-		t.Fatal("oversized file was accepted")
-	}
-	if err := os.Symlink(os.TempDir(), filepath.Join(root, "outside")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := readTaskFile(root, "outside", 1024); err == nil {
-		t.Fatal("symlink outside the output directory was accepted")
-	}
+	return config{OutputRoot: root, SkillsDir: skills, CodexBin: "codex", Timeout: time.Second, MaxOutput: 16}, root
 }
 
 func TestListFilesOrdersByModificationTime(t *testing.T) {
@@ -138,194 +94,6 @@ func TestWorkspaceFilesAreDiscoverableAfterStatusWasStored(t *testing.T) {
 	}
 	if !reflect.DeepEqual(files, []string{"brief.txt"}) {
 		t.Fatalf("workspace files = %#v", files)
-	}
-}
-
-func TestUploadTemporaryFileUsesTokenCredentialAndReturnsRelativeURL(t *testing.T) {
-	store := &statusStore{root: t.TempDir()}
-	key := fileKeyForData([]byte("video"))
-	previous := fileDeliveryStatus{
-		RequestID: "request-1", DeliveryID: "old-delivery", FileKey: key,
-		Status: "succeeded", URL: "/upload/expired.mp4",
-	}
-	if err := store.finishDelivery(previous); err != nil {
-		t.Fatal(err)
-	}
-	next := fileDeliveryStatus{
-		RequestID: previous.RequestID, DeliveryID: "new-delivery",
-		FileKey: key, Status: "running",
-	}
-	if execute, err := store.startDelivery(next); err != nil || !execute {
-		t.Fatalf("expired remote file was blocked by cached success: %t, %v", execute, err)
-	}
-	uploads := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/file/temporary/resolve/" && r.Method == http.MethodPost {
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"err":"temporary file not found"}`))
-			return
-		}
-		if r.URL.Path != "/api/file/run/" || r.Method != http.MethodPost {
-			t.Fatalf("unexpected upload request: %s %s", r.Method, r.URL.Path)
-		}
-		if r.Header.Get("Authorization") != "Bearer private-key" {
-			t.Fatalf("unexpected authorization header: %q", r.Header.Get("Authorization"))
-		}
-		uploads++
-		if err := r.ParseMultipartForm(1024); err != nil {
-			t.Fatal(err)
-		}
-		if r.FormValue("temporary") != "true" || r.FormValue("skill2api") != "true" {
-			t.Fatalf("unexpected upload fields: %#v", r.MultipartForm.Value)
-		}
-		file, header, err := r.FormFile("file")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer file.Close()
-		data, err := io.ReadAll(file)
-		if err != nil || header.Filename != "result.mp4" || !bytes.Equal(data, []byte("video")) {
-			t.Fatalf("unexpected upload file: name=%q data=%q err=%v", header.Filename, data, err)
-		}
-		_, _ = w.Write([]byte(fmt.Sprintf(`{"file":{"file_key":%q,"file_ext":"mp4"}}`, fileKeyForData([]byte("video")))))
-	}))
-	defer server.Close()
-
-	file, uploadURL, err := uploadTemporaryFile(context.Background(), config{UploadBaseURL: server.URL}, fileRequest{
-		FilePath:    "outputs/result.mp4",
-		Environment: map[string]string{"OPENAI_API_KEY": "private-key"},
-	}, []byte("video"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if uploads != 1 {
-		t.Fatalf("expired file upload count = %d, want 1", uploads)
-	}
-	if string(file) != fmt.Sprintf(`{"file_key":%q,"file_ext":"mp4"}`, key) || uploadURL != fmt.Sprintf("/upload/%s/%s/%s.mp4", key[:2], key[2:4], key) {
-		t.Fatalf("unexpected upload result: file=%s url=%q", file, uploadURL)
-	}
-}
-
-func TestUploadTemporaryFileNonJSONErrors(t *testing.T) {
-	for _, status := range []int{http.StatusForbidden, http.StatusTooManyRequests, http.StatusBadGateway, http.StatusOK} {
-		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/file/temporary/resolve/" {
-					w.WriteHeader(http.StatusNotFound)
-					return
-				}
-				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-				w.WriteHeader(status)
-				_, _ = w.Write([]byte("⚠ upstream unavailable"))
-			}))
-			defer server.Close()
-			_, _, err := uploadTemporaryFile(context.Background(), config{UploadBaseURL: server.URL}, fileRequest{
-				FilePath: "result.mp4", Environment: map[string]string{"OPENAI_API_KEY": "private-key"},
-			}, []byte("video"))
-			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", status)) {
-				t.Fatalf("expected HTTP status in error, got %v", err)
-			}
-			if got, want := isRetryableUploadError(err), status == http.StatusTooManyRequests || status >= http.StatusInternalServerError; got != want {
-				t.Fatalf("retryable = %t, want %t: %v", got, want, err)
-			}
-		})
-	}
-}
-
-func TestUploadTemporaryFileRetryReportsActualAttempts(t *testing.T) {
-	uploads := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Accept") != "application/json" {
-			t.Errorf("unexpected Accept header: %q", r.Header.Get("Accept"))
-		}
-		if r.URL.Path == "/api/file/temporary/resolve/" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		uploads++
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte("⚠ forbidden"))
-	}))
-	defer server.Close()
-	_, _, attempts, err := uploadTemporaryFileWithRetry(config{UploadBaseURL: server.URL}, fileRequest{
-		FilePath: "result.mp4", Environment: map[string]string{"OPENAI_API_KEY": "private-key"},
-	}, []byte("video"))
-	if err == nil || attempts != 1 || uploads != 1 {
-		t.Fatalf("expected one failed attempt: attempts=%d uploads=%d err=%v", attempts, uploads, err)
-	}
-}
-
-func TestUploadTemporaryFileReusesResolvedContent(t *testing.T) {
-	key := fileKeyForData([]byte("video"))
-	uploaded := false
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/file/temporary/resolve/":
-			if r.Method != http.MethodPost {
-				t.Fatalf("unexpected resolver method: %s", r.Method)
-			}
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"file":{"file_key":%q,"file_ext":"mp4","expires_at":9999},"url":"/upload/%s/%s/%s.mp4"}`, key, key[:2], key[2:4], key)))
-		case "/api/file/run/":
-			uploaded = true
-			w.WriteHeader(http.StatusInternalServerError)
-		default:
-			t.Fatalf("unexpected path: %s", r.URL.Path)
-		}
-	}))
-	defer server.Close()
-
-	file, uploadURL, err := uploadTemporaryFile(context.Background(), config{UploadBaseURL: server.URL}, fileRequest{
-		FilePath:    "outputs/result.mp4",
-		Environment: map[string]string{"OPENAI_API_KEY": "private-key"},
-	}, []byte("video"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if uploaded || string(file) == "" || uploadURL != fmt.Sprintf("/upload/%s/%s/%s.mp4", key[:2], key[2:4], key) {
-		t.Fatalf("resolved content was not reused: uploaded=%t file=%s url=%q", uploaded, file, uploadURL)
-	}
-}
-
-func TestDeliveryStatusSharesContentKeyState(t *testing.T) {
-	store := &statusStore{root: t.TempDir()}
-	first := fileDeliveryStatus{
-		RequestID: "request-1", DeliveryID: "delivery-1", FilePath: "source.mp4",
-		FileKey: "shared-key", Status: "running", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
-	}
-	execute, err := store.startDelivery(first)
-	if err != nil || !execute {
-		t.Fatalf("first delivery start = (%t, %v), want (true, nil)", execute, err)
-	}
-	second := fileDeliveryStatus{
-		RequestID: "request-1", DeliveryID: "delivery-2", FilePath: "source.mp4",
-		FileKey: "shared-key", Status: "running", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
-	}
-	execute, err = store.startDelivery(second)
-	if err != nil || execute {
-		t.Fatalf("second delivery start = (%t, %v), want (false, nil)", execute, err)
-	}
-	first.Status = "succeeded"
-	first.File = json.RawMessage(`{"file_key":"shared-key","file_ext":"mp4"}`)
-	first.URL = "/upload/sh/ar/shared-key.mp4"
-	if err := store.finishDelivery(first); err != nil {
-		t.Fatal(err)
-	}
-	got, err := store.readDelivery("request-1", "delivery-2")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Status != "succeeded" || got.URL != first.URL || got.DeliveryID != "delivery-2" {
-		t.Fatalf("shared delivery = %#v", got)
-	}
-	third := second
-	third.DeliveryID = "delivery-3"
-	execute, err = store.startDelivery(third)
-	if err != nil || !execute {
-		t.Fatalf("completed delivery must resolve remotely again: (%t, %v)", execute, err)
-	}
-	got, err = store.readDelivery(third.RequestID, third.DeliveryID)
-	if err != nil || got.Status != "running" || got.URL != "" {
-		t.Fatalf("new delivery retained stale success: %#v, %v", got, err)
 	}
 }
 
@@ -443,7 +211,8 @@ func TestSkillNamesReportsBrokenResourceSymlink(t *testing.T) {
 
 func TestStatusStoreAtomicWriteAndRecovery(t *testing.T) {
 	store := &statusStore{root: t.TempDir()}
-	v := taskStatus{RequestID: "r1", Status: "running", CreatedAt: "created", SkillName: "demo", OutputDir: filepath.Join(store.root, "r1")}
+	svc := &service{store: store, manager: newTaskManager()}
+	v := taskStatus{KeyTag: "test", RequestID: "r1", Status: "running", CreatedAt: "created", SkillName: "demo", OutputDir: filepath.Join(store.root, "r1")}
 	if err := store.write(v); err != nil {
 		t.Fatal(err)
 	}
@@ -457,7 +226,7 @@ func TestStatusStoreAtomicWriteAndRecovery(t *testing.T) {
 	if got.Status != "failed" || got.Error != "worker interrupted" || got.FinishedAt == "" {
 		t.Fatalf("unexpected recovered status: %#v", got)
 	}
-	if err := store.write(taskStatus{RequestID: "r2", Status: "running", StartedAt: "started", SessionID: "session-1"}); err != nil {
+	if err := store.write(taskStatus{KeyTag: "test", RequestID: "r2", Status: "running", StartedAt: "started", SessionID: "session-1"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.recoverRunning(); err != nil {
@@ -467,17 +236,14 @@ func TestStatusStoreAtomicWriteAndRecovery(t *testing.T) {
 	if err != nil || resumable.Status != "interrupted" || resumable.Error != "worker interrupted" || resumable.FinishedAt != "" {
 		t.Fatalf("unexpected resumable status: %#v err=%v", resumable, err)
 	}
-	if err := store.create(taskStatus{RequestID: "r2", Status: "queued"}, true); err == nil {
-		t.Fatal("force replaced an interrupted request")
-	}
-	claimed, err := store.claimInterrupted("r2")
+	claimed, err := svc.claimResume(resumeRequest{RequestID: "r2"}, false, false)
 	if err != nil || claimed.Status != "running" || claimed.StartedAt == "started" {
 		t.Fatalf("interrupted request was not claimed: %#v err=%v", claimed, err)
 	}
 	if err := store.write(taskStatus{RequestID: "r3", Status: "succeeded", StartedAt: "completed-attempt", FinishedAt: "finished", SessionID: "session-3"}); err != nil {
 		t.Fatal(err)
 	}
-	continued, err := store.claimSucceeded("r3")
+	continued, err := svc.claimResume(resumeRequest{RequestID: "r3", Instruction: "continue"}, false, true)
 	if err != nil || continued.Status != "running" || continued.StartedAt == "completed-attempt" || continued.FinishedAt != "" || continued.SessionID != "session-3" {
 		t.Fatalf("completed request was not claimed for continuation: %#v err=%v", continued, err)
 	}
@@ -486,21 +252,10 @@ func TestStatusStoreAtomicWriteAndRecovery(t *testing.T) {
 		if err := store.write(taskStatus{RequestID: id, Status: state, StartedAt: "previous", FinishedAt: "finished", SessionID: "session-" + state}); err != nil {
 			t.Fatal(err)
 		}
-		var resumed taskStatus
-		if state == "failed" {
-			resumed, err = store.claimFailed(id)
-		} else {
-			resumed, err = store.claimTerminated(id)
-		}
+		resumed, err := svc.claimResume(resumeRequest{RequestID: id}, false, false)
 		if err != nil || resumed.Status != "running" || resumed.FinishedAt != "" || resumed.SessionID == "" {
 			t.Fatalf("%s request was not claimed for continuation: %#v err=%v", state, resumed, err)
 		}
-	}
-	if err := store.create(taskStatus{RequestID: "r1", Status: "queued"}, false); err == nil {
-		t.Fatal("duplicate request was accepted")
-	}
-	if err := store.create(taskStatus{RequestID: "r1", Status: "queued"}, true); err != nil {
-		t.Fatalf("force replacement failed: %v", err)
 	}
 }
 
@@ -544,7 +299,7 @@ func TestDockerExecutionWithoutTokenUsageIsInterrupted(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := &statusStore{root: root}
-	if err := store.create(taskStatus{RequestID: req.RequestID, Status: "queued", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), SkillName: req.SkillName, OutputDir: req.OutputDir}, false); err != nil {
+	if err := store.write(taskStatus{RequestID: req.RequestID, Status: "queued", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), SkillName: req.SkillName, OutputDir: req.OutputDir}); err != nil {
 		t.Fatal(err)
 	}
 	execute(store, newTaskManager(), c, req)
@@ -575,7 +330,7 @@ func TestDockerExecutionFailureWithoutTokenUsagePreservesFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := &statusStore{root: root}
-	if err := store.create(taskStatus{RequestID: req.RequestID, Status: "queued", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), SkillName: req.SkillName, OutputDir: req.OutputDir}, false); err != nil {
+	if err := store.write(taskStatus{RequestID: req.RequestID, Status: "queued", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), SkillName: req.SkillName, OutputDir: req.OutputDir}); err != nil {
 		t.Fatal(err)
 	}
 	execute(store, newTaskManager(), c, req)
@@ -600,7 +355,7 @@ func TestDockerExecutionMarksInputRequiredInsteadOfSucceeded(t *testing.T) {
 	c.CodexDocker, c.CodexDockerBin = true, fakeDocker
 	req := generateRequest{RequestID: "request-1", SkillName: "demo", OutputDir: filepath.Join(root, "request-1"), Prompt: "Create the requested video."}
 	store := &statusStore{root: root}
-	if err := store.create(taskStatus{RequestID: req.RequestID, Status: "queued", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), SkillName: req.SkillName, OutputDir: req.OutputDir}, false); err != nil {
+	if err := store.write(taskStatus{RequestID: req.RequestID, Status: "queued", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), SkillName: req.SkillName, OutputDir: req.OutputDir}); err != nil {
 		t.Fatal(err)
 	}
 	execute(store, newTaskManager(), c, req)
@@ -920,11 +675,11 @@ func TestDockerCodexOptionalOptMountAndPath(t *testing.T) {
 	}
 }
 
-func TestDockerCodexEnvironmentFallsBackToWorkerKey(t *testing.T) {
+func TestDockerCodexEnvironmentRequiresClientKey(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "worker-key")
 	values := codexRequestEnvironment(config{CodexDocker: true}, map[string]string{"OTHER": "value"})
-	if values["OPENAI_API_KEY"] != "worker-key" {
-		t.Fatalf("worker fallback was not used: %#v", values)
+	if values["OPENAI_API_KEY"] != "" {
+		t.Fatalf("worker key must not be inherited: %#v", values)
 	}
 	values = codexRequestEnvironment(config{CodexDocker: true}, map[string]string{"OPENAI_API_KEY": "client-key"})
 	if values["OPENAI_API_KEY"] != "client-key" {
@@ -988,13 +743,6 @@ func TestDockerProviderURLConfiguration(t *testing.T) {
 	}
 }
 
-func TestUploadRejectsLegacyKey(t *testing.T) {
-	_, _, err := uploadTemporaryFile(context.Background(), config{}, fileRequest{Environment: map[string]string{"SANDBOX_AI_KEY": "legacy-key"}}, nil)
-	if err == nil || err.Error() != "OPENAI_API_KEY is required for file upload" {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
 func TestDockerCodexHomesAreIsolatedPerRequest(t *testing.T) {
 	c, root := testConfig(t)
 	c.CodexDocker = true
@@ -1048,6 +796,7 @@ func TestNativeCodexHomeIsPrivatePerRequest(t *testing.T) {
 func TestCleanupRemovesOnlyNamedExpiredDedicatedTaskDataAndSessions(t *testing.T) {
 	c, root := testConfig(t)
 	store := &statusStore{root: root}
+	svc := &service{store: store, manager: newTaskManager()}
 	now := time.Date(2026, time.September, 30, 12, 0, 0, 0, time.UTC)
 	expired := filepath.Join(root, "expired")
 	if err := os.MkdirAll(expired, 0750); err != nil {
@@ -1059,7 +808,7 @@ func TestCleanupRemovesOnlyNamedExpiredDedicatedTaskDataAndSessions(t *testing.T
 	if err := os.MkdirAll(codexHomeDir(c, "expired"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.write(taskStatus{RequestID: "expired", Status: "succeeded", FinishedAt: now.Add(-retentionAge).Format(time.RFC3339Nano), OutputDir: expired}); err != nil {
+	if err := store.write(taskStatus{RequestID: "expired", Status: "succeeded", FinishedAt: now.Add(-retentionAge).Format(time.RFC3339Nano), OutputDir: filepath.Join(expired, "workspace")}); err != nil {
 		t.Fatal(err)
 	}
 	otherExpired := filepath.Join(root, "other-expired")
@@ -1077,7 +826,7 @@ func TestCleanupRemovesOnlyNamedExpiredDedicatedTaskDataAndSessions(t *testing.T
 	if err := os.MkdirAll(resumed, 0750); err != nil {
 		t.Fatal(err)
 	}
-	if resumedStatus, err := store.claimSucceeded("resumed"); err != nil || resumedStatus.Status != "running" || resumedStatus.FinishedAt != "" {
+	if resumedStatus, err := svc.claimResume(resumeRequest{RequestID: "resumed", Instruction: "continue"}, false, true); err != nil || resumedStatus.Status != "running" || resumedStatus.FinishedAt != "" {
 		t.Fatalf("resumed task did not reset retention window: %#v err=%v", resumedStatus, err)
 	}
 	custom := filepath.Join(root, "custom-output")
@@ -1171,48 +920,6 @@ func TestCleanupUsesFinishedAtForRetentionDeadline(t *testing.T) {
 	}
 }
 
-func TestSubmitCleanupAtUsesRequestIDAndTerminalRetention(t *testing.T) {
-	c, _ := testConfig(t)
-	c.TaskPrefix = "generation-"
-	finishedAt := time.Date(2026, time.September, 30, 12, 0, 0, 0, time.UTC)
-	var gotFunc, gotName string
-	var gotOptions map[string]interface{}
-	err := submitCleanupAt(func(funcName, name string, options map[string]interface{}) error {
-		gotFunc, gotName, gotOptions = funcName, name, options
-		return nil
-	}, c, "request-1", finishedAt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gotFunc != "generation-skill2api_cleanup:node-a" || gotName != "request-1" || gotOptions["schedat"] != finishedAt.Add(retentionAge).Unix() {
-		t.Fatalf("cleanup schedule = func=%q name=%q options=%#v", gotFunc, gotName, gotOptions)
-	}
-}
-
-func TestNodeFunctionNamesKeepGenerateShared(t *testing.T) {
-	c := config{TaskPrefix: "generation-", NodeID: "node-a"}
-	want := []string{
-		"generation-skill2api_generate",
-		"generation-skill2api_status:node-a",
-		"generation-skill2api_file:node-a",
-		"generation-skill2api_file_delivery:node-a",
-		"generation-skill2api_file_delivery_status:node-a",
-		"generation-skill2api_resume:node-a",
-		"generation-skill2api_terminate:node-a",
-		"generation-skill2api_cleanup:node-a",
-	}
-	if got := registeredFunctionNames(c); !reflect.DeepEqual(got, want) {
-		t.Fatalf("registered function names = %#v, want %#v", got, want)
-	}
-}
-
-func TestQueuedGenerateResponseIncludesNodeID(t *testing.T) {
-	got := queuedGenerateResponse("request-1", "node-a")
-	if got != (generateResponse{RequestID: "request-1", Status: "queued", NodeID: "node-a"}) {
-		t.Fatalf("generate response = %#v", got)
-	}
-}
-
 func TestEnvironmentValuesAreRedacted(t *testing.T) {
 	got := environmentRedactions(map[string]string{"TOKEN": "first\nsecond", "EMPTY": "", "PREFIX": "first-value"})
 	if !reflect.DeepEqual(got, []string{"first-value", "second", "first"}) {
@@ -1222,14 +929,15 @@ func TestEnvironmentValuesAreRedacted(t *testing.T) {
 
 func TestClaimWaitingIsAtomic(t *testing.T) {
 	store := &statusStore{root: t.TempDir()}
+	svc := &service{store: store, manager: newTaskManager()}
 	if err := store.write(taskStatus{RequestID: "r1", Status: "waiting_for_input", SessionID: "session-1"}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := store.claimWaiting("r1")
+	got, err := svc.claimResume(resumeRequest{RequestID: "r1", Answer: "yes"}, true, false)
 	if err != nil || got.Status != "running" {
 		t.Fatalf("claim waiting failed: %#v err=%v", got, err)
 	}
-	if _, err := store.claimWaiting("r1"); err == nil {
+	if _, err := svc.claimResume(resumeRequest{RequestID: "r1", Answer: "yes"}, true, false); err == nil {
 		t.Fatal("waiting request was claimed twice")
 	}
 }
@@ -1257,39 +965,37 @@ func TestUpdateSessionIDOnlyUpdatesCurrentRun(t *testing.T) {
 
 func TestTerminateTransitionsActiveStates(t *testing.T) {
 	store := &statusStore{root: t.TempDir()}
+	svc := &service{store: store, manager: newTaskManager()}
 	for _, state := range []string{"queued", "running", "waiting_for_input"} {
 		id := "request-" + state
 		if err := store.write(taskStatus{RequestID: id, Status: state, Question: "question", Phase: "clarification"}); err != nil {
 			t.Fatal(err)
 		}
-		got, err := store.terminate(id)
+		got, err := svc.terminate(id)
 		if err != nil || got.Status != "terminated" || got.Error != "terminated by user" || got.FinishedAt == "" {
 			t.Fatalf("terminate %s: %#v err=%v", state, got, err)
 		}
 		if got.Question != "" || got.Phase != "" {
 			t.Fatalf("interactive fields were retained: %#v", got)
 		}
-		again, err := store.terminate(id)
+		again, err := svc.terminate(id)
 		if err != nil || again.Status != "terminated" {
 			t.Fatalf("repeated terminate: %#v err=%v", again, err)
 		}
 	}
 }
 
-func TestWriteFromRunningDoesNotOverrideTermination(t *testing.T) {
+func TestStaleRunDoesNotOverrideTermination(t *testing.T) {
 	store := &statusStore{root: t.TempDir()}
+	svc := &service{store: store, manager: newTaskManager()}
 	running := taskStatus{RequestID: "r1", Status: "running", StartedAt: "started"}
 	if err := store.write(running); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.terminate(running.RequestID); err != nil {
+	if _, err := svc.terminate(running.RequestID); err != nil {
 		t.Fatal(err)
 	}
-	running.Status = "succeeded"
-	written, err := store.writeFromRunning(running)
-	if err != nil || written {
-		t.Fatalf("terminated request was overwritten: written=%t err=%v", written, err)
-	}
+	runTurns(store, svc.manager, svc.c, running, generateRequest{RequestID: running.RequestID}, nil)
 	got, err := store.read(running.RequestID)
 	if err != nil || got.Status != "terminated" {
 		t.Fatalf("unexpected stored status: %#v err=%v", got, err)
@@ -1307,19 +1013,6 @@ func TestTaskManagerCancel(t *testing.T) {
 		t.Fatal("cancel function was not called")
 	}
 	manager.unregister("r1")
-}
-
-func TestPublicStatusExposesModelButNotSession(t *testing.T) {
-	data, err := json.Marshal(publicStatus(taskStatus{RequestID: "r1", Status: "waiting_for_input", Model: "gpt-6-sol", SessionID: "secret"}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(data), "secret") || strings.Contains(string(data), "session_id") {
-		t.Fatalf("session leaked in public status: %s", data)
-	}
-	if !strings.Contains(string(data), `"model":"gpt-6-sol"`) {
-		t.Fatalf("model missing from public status: %s", data)
-	}
 }
 
 func TestRunCodexWritesOutputLogsAndReadsTail(t *testing.T) {
@@ -1447,9 +1140,9 @@ func TestRunCodexSeparatorsPreserveInputRequest(t *testing.T) {
 		if err != nil || !needed || input.Question != "Next?" || len(input.Options) != 1 || input.Options[0] != "yes" {
 			t.Fatalf("%s input parsing: input=%+v needed=%t err=%v", phase, input, needed, err)
 		}
-		status, err := statusWithLogOutput(taskStatus{OutputDir: out}, c.MaxOutput)
-		if err != nil || !strings.Contains(status.Stdout, prefix) {
-			t.Fatalf("status missing separator: stdout=%q err=%v", status.Stdout, err)
+		logTail, err := readOutputTail(filepath.Join(out, stdoutLogName), c.MaxOutput)
+		if err != nil || !strings.Contains(logTail, prefix) {
+			t.Fatalf("log missing separator: stdout=%q err=%v", logTail, err)
 		}
 	}
 }
@@ -1558,32 +1251,6 @@ func TestRunCodexRedactsPromptAndResumeAnswerFromLogs(t *testing.T) {
 	}
 }
 
-func TestRunCodexDebugPreservesSensitiveLogs(t *testing.T) {
-	c, root := testConfig(t)
-	c.Debug = true
-	c.MaxOutput = 4096
-	bin := filepath.Join(root, "fake-codex")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf 'secret prompt value\\n' >&2\nprintf 'session id: private-session-1\\n' >&2\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	c.CodexBin = bin
-	out := filepath.Join(root, "request-1")
-	if err := os.MkdirAll(out, 0750); err != nil {
-		t.Fatal(err)
-	}
-	_, stderr, sessionID, err := runCodexWithSession(context.Background(), c, generateRequest{OutputDir: out, Prompt: "secret prompt value"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sessionID != "private-session-1" || !strings.Contains(stderr, "secret prompt value") || !strings.Contains(stderr, "private-session-1") {
-		t.Fatalf("debug output did not preserve sensitive data: session=%q stderr=%q", sessionID, stderr)
-	}
-	logData, err := os.ReadFile(filepath.Join(out, stderrLogName))
-	if err != nil || !strings.Contains(string(logData), "private-session-1") {
-		t.Fatalf("debug stderr log missing session ID: %q err=%v", logData, err)
-	}
-}
-
 func TestRunCodexPassesEnvironmentAndModelWithoutLeakingValue(t *testing.T) {
 	c, root := testConfig(t)
 	bin := filepath.Join(root, "fake-codex")
@@ -1617,42 +1284,5 @@ func TestRunCodexPassesEnvironmentAndModelWithoutLeakingValue(t *testing.T) {
 	stderrLog, err := os.ReadFile(filepath.Join(out, stderrLogName))
 	if err != nil || strings.Contains(string(stderrLog), "private-value") {
 		t.Fatalf("environment value leaked in stderr log: %q err=%v", stderrLog, err)
-	}
-}
-
-func TestStatusWithLogOutputReadsLogsWithoutWritingStatus(t *testing.T) {
-	root := t.TempDir()
-	outputDir := filepath.Join(root, "request-1")
-	if err := os.MkdirAll(outputDir, 0750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(outputDir, stdoutLogName), []byte("1234567890abcdefghij"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(outputDir, stderrLogName), []byte("stderr"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	store := &statusStore{root: root}
-	v := taskStatus{RequestID: "request-1", Status: "running", OutputDir: outputDir}
-	if err := store.write(v); err != nil {
-		t.Fatal(err)
-	}
-	before, err := os.ReadFile(store.path(v.RequestID))
-	if err != nil {
-		t.Fatal(err)
-	}
-	response, err := statusWithLogOutput(v, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if response.Stdout != "[earlier output truncated]\nabcdefghij" || response.Stderr != "stderr" {
-		t.Fatalf("unexpected status output: %#v", response)
-	}
-	after, err := os.ReadFile(store.path(v.RequestID))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(before, after) {
-		t.Fatal("status query unexpectedly rewrote status.json")
 	}
 }

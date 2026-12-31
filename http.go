@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -65,7 +64,7 @@ func (s *service) lookup(id string) (taskStatus, error) {
 		return taskStatus{}, os.ErrNotExist
 	}
 	v, err := s.store.read(id)
-	if err != nil || !v.HTTP || v.RequestID != id || v.OutputDir != filepath.Join(s.store.root, id, "workspace") {
+	if err != nil || v.KeyTag == "" || v.RequestID != id || v.OutputDir != filepath.Join(s.store.root, id, "workspace") {
 		return taskStatus{}, os.ErrNotExist
 	}
 	for _, dir := range []string{filepath.Dir(v.OutputDir), v.OutputDir} {
@@ -82,36 +81,22 @@ func (s *service) routes() http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
 		var userKey string
-		if s.c.byok != nil {
-			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.c.APIKey)) == 1 {
-				if r.Method != "GET" || (r.URL.Path != "/health" && r.URL.Path != "/v1/skills") {
-					problem(w, 403, "use a model API key for tasks")
-					return
-				}
-			} else {
-				userKey = s.c.byok.open(r)
-				if userKey == "" || subtle.ConstantTimeCompare([]byte(userKey), []byte(s.c.APIKey)) == 1 {
-					problem(w, 401, "encrypted model API key required")
-					return
-				}
-				if r.Method == "GET" && (r.URL.Path == "/health" || r.URL.Path == "/v1/skills" || r.URL.Path == "/v1/tasks") {
-					if code := checkProviderKey(r.Context(), userKey); code != 0 {
-						problem(w, code, "model API key validation failed")
-						return
-					}
-				}
-			}
-		} else if s.c.APIKey != "" {
-			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.c.APIKey)) != 1 {
-				w.Header().Set("WWW-Authenticate", "Bearer")
-				problem(w, 401, "authentication required")
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.c.APIKey)) == 1 {
+			if r.Method != "GET" || (r.URL.Path != "/health" && r.URL.Path != "/v1/skills") {
+				problem(w, 403, "use a model API key for tasks")
 				return
 			}
 		} else {
-			host, _, _ := net.SplitHostPort(r.RemoteAddr)
-			if !net.ParseIP(host).IsLoopback() || r.Header.Get("Origin") != "" {
-				problem(w, 403, "local clients only")
+			userKey = s.c.byok.open(r)
+			if userKey == "" || subtle.ConstantTimeCompare([]byte(userKey), []byte(s.c.APIKey)) == 1 {
+				problem(w, 401, "encrypted model API key required")
 				return
+			}
+			if r.Method == "GET" && (r.URL.Path == "/health" || r.URL.Path == "/v1/skills" || r.URL.Path == "/v1/tasks") {
+				if code := checkProviderKey(r.Context(), userKey); code != 0 {
+					problem(w, code, "model API key validation failed")
+					return
+				}
 			}
 		}
 		switch r.Method + " " + r.URL.Path {
@@ -254,7 +239,6 @@ func (s *service) routes() http.Handler {
 
 func (s *service) createHTTP(w http.ResponseWriter, r *http.Request, userKey string) {
 	var input struct {
-		ID     string       `json:"request_id"`
 		Skill  string       `json:"skill_name"`
 		Prompt string       `json:"prompt"`
 		Model  string       `json:"model"`
@@ -268,18 +252,11 @@ func (s *service) createHTTP(w http.ResponseWriter, r *http.Request, userKey str
 		problem(w, 400, "invalid files")
 		return
 	}
-	if userKey != "" {
-		if input.ID != "" {
-			problem(w, 400, "omit request_id for user-key tasks")
-			return
-		}
-		if code := checkProviderKey(r.Context(), userKey); code != 0 {
-			problem(w, code, "model API key validation failed")
-			return
-		}
-		input.ID = newUserTaskID()
+	if code := checkProviderKey(r.Context(), userKey); code != 0 {
+		problem(w, code, "model API key validation failed")
+		return
 	}
-	v, err := s.submit(generateRequest{Environment: modelEnvironment(userKey), RequestID: input.ID, SkillName: input.Skill, Prompt: input.Prompt, Model: input.Model}, true, input.Auto, input.Files)
+	v, err := s.submit(generateRequest{Environment: modelEnvironment(userKey), RequestID: newUserTaskID(), SkillName: input.Skill, Prompt: input.Prompt, Model: input.Model}, input.Auto, input.Files)
 	if err != nil {
 		serviceError(w, err)
 		return

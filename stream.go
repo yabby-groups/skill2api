@@ -33,9 +33,7 @@ func newStream(s *statusStore, v taskStatus, c config) *codexStream {
 		}
 	}
 	stream.emit = func(kind string, data fields) {
-		if v.HTTP {
-			s.emit(v.RequestID, kind, data)
-		}
+		s.emit(v.RequestID, kind, data)
 	}
 	return stream
 }
