@@ -233,7 +233,7 @@ func (s *service) routes() http.Handler {
 				serviceError(w, errConflict)
 				return
 			}
-			result := s.store.cleanupHTTP(s.c, id, time.Now(), true)
+			result := s.store.clean(s.c, id, time.Now(), true)
 			if result.Status != "deleted" {
 				problem(w, 409, "cannot remove task")
 				return

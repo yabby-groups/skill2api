@@ -7,7 +7,9 @@ task service directly. Use one process per output root.
 ## Direct HTTP with an encrypted user API key
 
 Clients fetch the worker address and its public key together from Myna
-over HTTPS. All task requests go to the worker, without OAuth or Periodic.
+over HTTPS. Clients send all task requests directly to the worker. The worker
+uses Periodic only for delayed cleanup in HTTP mode. Keep the existing
+`PERIODIC_PORT`, `SKILL2API_NODE_ID`, `TASK_PREFIX` and Periodic RSA settings.
 
 Keep a persistent RSA private key on the worker outside the output and
 skills directories. Generate it once with permissions 0600. Publish its
@@ -32,7 +34,6 @@ export SKILL2API_BYOK_PRIVATE_KEY_FILE="$PWD/worker.pem"
 export SKILL2API_HTTP_ADDR=0.0.0.0:18080
 export SKILL2API_OUTPUT_ROOT=output
 export SKILL2API_SKILLS_DIR=skills
-export SKILL2API_RETENTION_SECONDS=86400
 export SKILL2API_CODEX_DOCKER=true
 export OPENAI_BASE_URL=https://api.huabot.com/v1
 ```
@@ -79,25 +80,18 @@ again after a restart or resume. The tag cannot recover the key. Other keys
 cannot list, read, modify or delete this user's tasks. Avoid including keys
 in prompts or input files.
 
-## HTTP task retention
+## HTTP task deletion
 
-Default retention is 24 hours (`SKILL2API_RETENTION_SECONDS=86400`).
-Completed, failed and terminated tasks age from completion. A later input
-transfer resets that deadline. Drafts, interrupted tasks and tasks awaiting
-input age from their last update. Reading status or downloading a result
-does not reset the deadline. The worker scans at startup and during runtime.
-It defers cleanup during execution, queuing, cancellation, uploads and
-downloads. Archive results before expiry. Upgrading also applies this
-shorter deadline to existing idle tasks previously retained for seven days.
+HTTP uses the same [delayed cleanup](#cleanup-expired-tasks) as Periodic tasks.
 
 `DELETE /v1/tasks/{id}` removes the idle task immediately, including its
 workspace, metadata, event journal, private logs and Codex session.
 A busy task returns 409. A completed deletion returns
 `{"data":{"status":"deleted"}}`. Client downloads remain untouched.
 
-## Start standalone HTTP
+## Start HTTP
 
-Build with Go 1.25.4 or newer. Install a Codex CLI supporting `exec --json`
+Configure [Periodic](#periodic-prerequisites) for cleanup. Build with Go 1.25.4 or newer. Install a Codex CLI supporting `exec --json`
 and `exec resume`, configure provider authentication for the worker, and install
 at least one `skills/<name>/SKILL.md`. The example assumes a local authenticated
 Codex setup. The worker assigns a dedicated HOME to each task. An explicitly
@@ -121,15 +115,14 @@ export SKILL2API_HTTP_ADDR=127.0.0.1:8080
 
 | Variable | Behavior |
 | --- | --- |
-| `SKILL2API_MODE` | `periodic` by default. `http` skips Periodic, RSA, node ID and temporary delivery configuration. `both` starts the worker independently, with HTTP available during connection retries. Invalid Periodic configuration disables that worker in `both`. |
+| `SKILL2API_MODE` | `periodic` by default. `http` registers only the cleanup function with Periodic. `both` registers all Periodic functions and serves HTTP. HTTP remains available during connection retries. |
 | `SKILL2API_HTTP_ADDR` | Default `127.0.0.1:8080`. A non-loopback listener requires a key. |
-| `SKILL2API_HTTP_API_KEY` | In standalone mode without BYOK, all routes with a configured key require `Authorization: Bearer <key>`. Without it only direct local clients without Origin are accepted. Set a key behind a proxy and terminate TLS before exposing the service externally. One key grants access to all HTTP tasks. |
+| `SKILL2API_HTTP_API_KEY` | In HTTP mode without BYOK, all routes with a configured key require `Authorization: Bearer <key>`. Without it only direct local clients without Origin are accepted. Set a key behind a proxy and terminate TLS before exposing the service externally. One key grants access to all HTTP tasks. |
 | `SKILL2API_FETCH_ALLOWED_ORIGINS` | Comma-separated exact internal origins such as `https://files.internal:8443,http://127.0.0.1:9001`. Empty by default. No paths, wildcards or credentials. |
-| `SKILL2API_RETENTION_SECONDS` | All idle HTTP tasks default to 86400 seconds. See HTTP task retention above. |
-| `SKILL2API_CODEX_TIMEOUT_SECONDS` | Per turn, default 21600. Set 0 to disable the fixed timeout. No token budget or required usage summary. |
+| `SKILL2API_CODEX_TIMEOUT_SECONDS` | Positive seconds per turn. The default is 21600 (six hours). |
 
 The existing Codex, Docker and skill settings apply to both transports.
-The service allows eight concurrent executions and eight concurrent transfers.
+The service limits concurrent HTTP file transfers to eight. Task execution has no separate concurrency limit.
 A business system should archive originals and final results before expiry.
 Use separate request IDs across transports. HTTP only exposes HTTP-created
 tasks. It never calls the Periodic file functions or temporary upload service.
@@ -255,7 +248,8 @@ limits never set a task budget.
   or terminated turn marks messages `message_failed`. Verify results separately.
 - After success use `messages` or `resume` with an instruction. Failed,
   interrupted or terminated tasks with a saved session also support resume.
-  A missing session gives 409. If restoration fails, explicitly start with
+  Answering a pending question without a saved session marks the task failed.
+  Other missing sessions give 409. If restoration fails, explicitly start with
   `restart:true` to use the original prompt and existing files in a new
   session. Prior files and logs persist. This does not replay failed messages.
 - Concurrent execution and transfers on the same task conflict. Use DELETE
@@ -265,9 +259,11 @@ limits never set a task budget.
 
 ## Periodic prerequisites
 
-- The Periodic service is running.
-- Each worker requires a unique, safe `SKILL2API_NODE_ID`. It registers the
-  shared `skill2api_generate` entrypoint plus node-scoped follow-up functions:
+- All modes require `PERIODIC_PORT` and a unique, stable `SKILL2API_NODE_ID`.
+  Set `PERIODIC_RSA_PRIVATE_KEY_PATH` and `PERIODIC_RSA_PUBLIC_KEY_PATH`
+  unless the server uses plain mode (`PERIODIC_RSA_MODE=0`).
+- HTTP mode registers only `skill2api_cleanup:<node_id>`. The other modes
+  register the shared `skill2api_generate` entrypoint and these functions:
   `skill2api_status:<node_id>`, `skill2api_file:<node_id>`,
   `skill2api_file_delivery:<node_id>`,
   `skill2api_file_delivery_status:<node_id>`, `skill2api_resume:<node_id>`,
@@ -336,7 +332,7 @@ job name. The normal states are:
 | --- | --- |
 | `queued` | The job was created and is waiting to run. |
 | `running` | Codex is executing the skill. |
-| `interrupted` | Worker restarted or a turn timed out with a saved session; when a session was saved, it can be resumed. |
+| `interrupted` | A worker restart interrupted a saved session, or a Docker run ended without its usage summary. Resume with the saved session. |
 | `waiting_for_input` | The skill asked a question and is waiting for an answer. |
 | `succeeded` | The task completed successfully; `files` lists files by modification time, oldest first. |
 | `failed` | Execution failed; inspect `error`, `stdout`, and `stderr`. |
@@ -527,7 +523,7 @@ upload request.
 `SKILL2API_CODEX_TIMEOUT_SECONDS` bounds each Codex execution, including an
 execution resumed after an interactive prompt. It defaults to 21600 seconds
 (6 hours), which accommodates long-running video-generation skills. Set it to
-a larger positive number for a longer limit or 0 to disable the fixed timeout.
+a larger positive number for a longer limit. Zero and negative values are invalid.
 
 Set `SKILL2API_DEBUG=true` to disable privacy redaction in worker-managed Codex
 logs and status log tails. It is read when the worker starts and defaults to
@@ -562,21 +558,26 @@ kept; termination only updates the task state.
 
 ## Cleanup Expired Tasks
 
-Skill2API submits this function before each `generate` or `resume` execution.
-It is delayed for 24 hours, and its Periodic job name is the canonical request
-ID. It can also be invoked manually for one request:
+On creation and resume, Skill2API schedules a Periodic cleanup job for
+24 hours later. Its name is the request ID. It carries no task payload.
+If scheduling fails, the worker logs the failure and continues. Existing
+HTTP tasks without a scheduled job can be submitted individually:
 
 ```bash
-periodic run skill2api_cleanup:node-a request-1 --timeout 30
+periodic submit skill2api_cleanup:node-a request-1
 ```
 
 It deletes `succeeded`, `failed`, and `terminated` tasks, including
 `status.json`, logs, generated files, and the private per-request Codex home
-containing the resumable session. If the task is still active when cleanup runs,
-the cleanup job uses `SchedLater(86400)` and checks again one day later.
+containing the resumable session. These tasks must have a valid `finished_at`.
+If less than 24 hours have passed since completion, the job reschedules for
+the remaining time rounded up to whole seconds. Uploads and downloads leave
+`finished_at` intact. For every nonterminal state, including drafts, interrupted
+tasks and tasks waiting for input, the job calls `SchedLater(86400)` and checks
+again one day later. There is no age limit for nonterminal tasks.
 
-Cleanup only deletes the documented dedicated layout where `output_dir` equals
-`request_id`. Custom output directories are skipped to avoid deleting shared
+Cleanup requires a dedicated output directory, `<request_id>/workspace` for
+HTTP or `<request_id>` for Periodic. Custom directories are skipped to protect
 data. The response contains the `request_id` and a status of `deleted`,
 `not_due`, `deferred`, `skipped`, `not_found`, or `failed`.
 
@@ -665,6 +666,12 @@ Codex process exit into a non-terminal task state.
 ## Restart, Duplicate, and Failure Handling
 
 - A `waiting_for_input` job survives a worker restart and can be resumed.
+  Answering without a saved session marks that job failed.
+- Periodic uses plain Codex output. HTTP uses JSON events for public progress.
+  For Docker, a saved session without a usage summary (`tokens used` or JSON
+  `turn.completed.usage`) stays interrupted on initial exit or a successful
+  but incomplete resume. A valid clarification takes priority. A resume
+  command that exits with an error fails the task.
 - A running job with a saved Codex session is marked `interrupted` after a
   worker restart and can be resumed through `skill2api_resume`. A job whose
   session ID was not yet saved is marked `failed` with `worker interrupted`.

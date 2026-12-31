@@ -37,6 +37,41 @@ func parseInputRequest(stdout string) (inputRequest, bool, error) {
 	return request, true, nil
 }
 
+func hasTokenUsageSummary(output string) bool {
+	lines := strings.Split(strings.TrimRight(output, "\r\n"), "\n")
+	end := len(lines)
+	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	if end < 2 || !strings.Contains(strings.ToLower(strings.TrimSpace(lines[end-2])), "tokens used") {
+		return false
+	}
+	for _, field := range strings.Fields(strings.TrimSpace(lines[end-1])) {
+		if !numericTokenField(field) {
+			return false
+		}
+	}
+	return strings.TrimSpace(lines[end-1]) != ""
+}
+
+func numericTokenField(value string) bool {
+	value = strings.Trim(value, ",")
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if r != ',' && (r < '0' || r > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func interruptedDockerExecution(c config, sessionID, stderr string) bool {
+	return c.CodexDocker && sessionID != "" && !hasTokenUsageSummary(stderr) &&
+		(c.stream == nil || !c.stream.hasUsage)
+}
+
 func inputRequestFromLog(outputDir string) (inputRequest, bool, error) {
 	return inputRequestFromLogSince(outputDir, 0)
 }

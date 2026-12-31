@@ -11,8 +11,6 @@ import (
 )
 
 func execute(st *statusStore, m *taskManager, c config, req generateRequest) {
-	m.slots <- struct{}{}
-	defer func() { <-m.slots }()
 	v, err := st.claimQueued(req.RequestID, req.createdAt)
 	if err != nil {
 		return
@@ -35,8 +33,7 @@ func (v *taskStatus) setPending(state string) {
 	}
 }
 
-// Each attempt owns one cancellation and one slot. Merge messages received
-// during the turn under the same lock that commits its result.
+// Merge messages received during the turn under the same lock that commits its result.
 func runTurns(st *statusStore, m *taskManager, c config, v taskStatus, req generateRequest, resume *resumeRequest) {
 	id := v.RequestID
 	ctx, stop := context.WithCancel(context.Background())
@@ -49,15 +46,6 @@ func runTurns(st *statusStore, m *taskManager, c config, v taskStatus, req gener
 	}
 	m.register(id, stop)
 	st.mu.Unlock()
-	if resume != nil {
-		select {
-		case m.slots <- struct{}{}:
-			defer func() { <-m.slots }()
-		case <-ctx.Done():
-			m.unregister(id)
-			return
-		}
-	}
 	for {
 		result := v
 		result.Messages = append([]taskMessage(nil), v.Messages...)
@@ -77,8 +65,8 @@ func runTurns(st *statusStore, m *taskManager, c config, v taskStatus, req gener
 				}
 				resume.Instruction = strings.Join(extra, "\n")
 			}
+			c.stream = newStream(st, v, c)
 		}
-		c.stream = newStream(st, v, c)
 		log.Printf("event=skill2api_state request_id=%s status=running", id)
 		runTurn(ctx, st, c, &result, req, resume)
 		st.mu.Lock()
@@ -122,12 +110,8 @@ func runTurns(st *statusStore, m *taskManager, c config, v taskStatus, req gener
 }
 
 func runTurn(parent context.Context, st *statusStore, c config, v *taskStatus, req generateRequest, resume *resumeRequest) {
-	ctx := parent
-	if c.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(parent, c.Timeout)
-		defer cancel()
-	}
+	ctx, cancel := context.WithTimeout(parent, c.Timeout)
+	defer cancel()
 	dir := v.OutputDir
 	if c.logDir != "" {
 		dir = c.logDir
@@ -148,6 +132,7 @@ func runTurn(parent context.Context, st *statusStore, c config, v *taskStatus, r
 		}()
 	}
 	err := os.MkdirAll(v.OutputDir, 0750)
+	var stderr string
 	var offset int64
 	if err == nil && (resume != nil || v.HTTP) {
 		offset, err = outputLogSize(filepath.Join(dir, stdoutLogName))
@@ -157,14 +142,14 @@ func runTurn(parent context.Context, st *statusStore, c config, v *taskStatus, r
 		var names []string
 		skills, names, err = readSkills(c, req.SkillName)
 		if err == nil {
-			_, _, v.SessionID, err = runCodexWithSessionCallbackSkills(ctx, c, req, skills, names, func(id string) {
+			_, stderr, v.SessionID, err = runCodexWithSessionCallbackSkills(ctx, c, req, skills, names, func(id string) {
 				if e := st.updateSessionID(req.RequestID, v.StartedAt, id); e != nil {
 					log.Printf("event=session_write_failed request_id=%s", req.RequestID)
 				}
 			})
 		}
 	} else if err == nil {
-		_, _, err = runCodexResume(ctx, c, *v, resume.Answer, resume.Instruction, resume.Environment)
+		_, stderr, err = runCodexResume(ctx, c, *v, resume.Answer, resume.Instruction, resume.Environment)
 	}
 	if c.CodexDocker && ctx.Err() != nil {
 		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -172,34 +157,48 @@ func runTurn(parent context.Context, st *statusStore, c config, v *taskStatus, r
 		cancel()
 	}
 	v.Question, v.Options, v.Phase, v.Error, v.FinishedAt = "", nil, "", "", ""
-	if err == nil && c.stream.failed {
+	if err == nil && c.stream != nil && c.stream.failed {
 		err = errors.New("Codex turn failed")
 	}
+	if err != nil && resume == nil && interruptedDockerExecution(c, v.SessionID, stderr) {
+		v.Status, v.Error = "interrupted", "Docker execution interrupted before token usage was recorded"
+		captureExistingFiles(v)
+		return
+	}
 	if err == nil {
-		input, needed := c.stream.input, c.stream.needed
-		err = c.stream.parseErr
-		if !c.stream.hasMessage {
+		var input inputRequest
+		var needed bool
+		if c.stream != nil && c.stream.hasMessage {
+			input, needed, err = c.stream.input, c.stream.needed, c.stream.parseErr
+		} else {
 			input, needed, err = inputRequestFromLogSince(dir, offset)
 		}
 		if err == nil && needed {
 			if v.SessionID == "" {
-				err = errSession
+				err = errors.New("Codex session ID was not found; cannot resume interactive task")
 			} else {
-				v.Status, v.Phase, v.Question, v.Options = "waiting_for_input", "clarification", c.stream.clean(input.Question), input.Options
-				for i, opt := range v.Options {
-					v.Options[i] = c.stream.clean(opt)
+				if c.stream != nil {
+					input.Question = c.stream.clean(input.Question)
+					for i, opt := range input.Options {
+						input.Options[i] = c.stream.clean(opt)
+					}
 				}
+				v.Status, v.Phase, v.Question, v.Options = "waiting_for_input", "clarification", input.Question, input.Options
 				return
 			}
 		}
 	}
-	captureExistingFiles(v)
+	if err == nil && interruptedDockerExecution(c, v.SessionID, stderr) {
+		v.Status, v.Error = "interrupted", "Docker execution ended without token usage summary"
+		captureExistingFiles(v)
+		return
+	}
+	if err == nil {
+		v.Files, err = listFiles(workspaceFor(v.OutputDir).hostPath)
+	}
 	v.FinishedAt = nowUTC()
 	if err != nil {
 		v.Status, v.Error = "failed", err.Error()
-		if ctx.Err() != nil && v.SessionID != "" {
-			v.Status, v.FinishedAt = "interrupted", ""
-		}
 		return
 	}
 	v.Status = "succeeded"

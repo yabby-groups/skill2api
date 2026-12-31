@@ -192,8 +192,6 @@ type config struct {
 	byok                   *userKeyAuth
 	Mode, HTTPAddr, APIKey string
 	FetchOrigins           map[string]bool
-	Retention              time.Duration
-	periodicErr            error
 	stream                 *codexStream
 	logDir                 string
 	PeriodicAddr           string
@@ -226,13 +224,12 @@ type statusStore struct {
 
 type taskManager struct {
 	mu        sync.Mutex
-	slots     chan struct{}
 	transfers chan struct{}
 	cancels   map[string]context.CancelFunc
 }
 
 func newTaskManager() *taskManager {
-	return &taskManager{transfers: make(chan struct{}, 8), slots: make(chan struct{}, 8), cancels: make(map[string]context.CancelFunc)}
+	return &taskManager{transfers: make(chan struct{}, 8), cancels: make(map[string]context.CancelFunc)}
 }
 
 func (m *taskManager) register(id string, cancel context.CancelFunc) {

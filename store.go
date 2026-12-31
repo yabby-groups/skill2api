@@ -236,11 +236,19 @@ func (s *statusStore) claimContinuation(id, expectedStatus string) (taskStatus, 
 }
 
 func (s *statusStore) continueUnlocked(v taskStatus) (taskStatus, error) {
-	if v.SessionID == "" {
-		return v, errSession
+	if v.Status == "waiting_for_input" {
+		if v.SessionID == "" {
+			v.Status, v.Error, v.FinishedAt = "failed", "Codex session ID is missing", nowUTC()
+			v.Question, v.Options, v.Phase = "", nil, ""
+			return v, s.writeUnlocked(v)
+		}
+	} else {
+		if v.SessionID == "" {
+			return v, errSession
+		}
+		v.StartedAt = nowUTC()
 	}
 	v.Status = "running"
-	v.StartedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	v.FinishedAt, v.Error, v.Question, v.Options, v.Phase, v.Stdout, v.Stderr = "", "", "", nil, "", "", ""
 	if err := s.writeUnlocked(v); err != nil {
 		return taskStatus{}, err
@@ -374,12 +382,10 @@ func removeTaskData(taskDir, statusPath string, removeAll func(string) error) er
 }
 
 func (s *statusStore) cleanup(c config, id string, now time.Time) cleanupResponse {
-	return s.clean(c, id, now, false, false)
+	return s.clean(c, id, now, false)
 }
-func (s *statusStore) cleanupHTTP(c config, id string, now time.Time, manual bool) cleanupResponse {
-	return s.clean(c, id, now, true, manual)
-}
-func (s *statusStore) clean(c config, id string, now time.Time, httpOnly, manual bool) cleanupResponse {
+
+func (s *statusStore) clean(c config, id string, now time.Time, manual bool) cleanupResponse {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -394,20 +400,15 @@ func (s *statusStore) clean(c config, id string, now time.Time, httpOnly, manual
 		return result
 	}
 	dir := filepath.Join(s.root, id)
-	retention := retentionAge
-	if httpOnly != v.HTTP {
+	if manual && !v.HTTP {
 		result.Status = "skipped"
 		return result
 	}
 	if v.HTTP {
 		dir = filepath.Join(dir, "workspace")
-		retention = c.Retention
-		if !terminalStatus(v.Status) {
-			v.FinishedAt = v.UpdatedAt
-		}
 	}
 	if s.stopping[id] || v.Transferring || s.readers[id] > 0 ||
-		v.Status == "running" || v.Status == "queued" || !v.HTTP && !terminalStatus(v.Status) {
+		v.Status == "running" || v.Status == "queued" || !manual && !terminalStatus(v.Status) {
 		result.Status, result.Error = "deferred", "request is not terminal"
 		return result
 	}
@@ -416,9 +417,9 @@ func (s *statusStore) clean(c config, id string, now time.Time, httpOnly, manual
 		result.Status, result.Error = "not_due", "request has no valid completion time"
 		return result
 	}
-	if !manual && finishedAt.Add(retention).After(now) {
+	if !manual && finishedAt.Add(retentionAge).After(now) {
 		result.Status, result.Error = "not_due", "retention period has not elapsed"
-		result.retryAt = finishedAt.Add(retention)
+		result.retryAt = finishedAt.Add(retentionAge)
 		return result
 	}
 	if filepath.Clean(v.OutputDir) != dir {

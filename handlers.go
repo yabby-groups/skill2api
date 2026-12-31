@@ -284,6 +284,10 @@ func handleResume(job periodic.Job, store *statusStore, manager *taskManager, c 
 		doneJSON(job, map[string]any{"request_id": req.RequestID, "status": status, "error": err.Error()})
 		return
 	}
+	if v.Status == "failed" {
+		doneJSON(job, map[string]any{"request_id": req.RequestID, "status": v.Status, "error": v.Error})
+		return
+	}
 	doneJSON(job, map[string]any{"request_id": req.RequestID, "status": v.Status})
 }
 
@@ -366,6 +370,9 @@ func addWorkerFunc(worker *periodic.Worker, function string, handler func(period
 }
 
 func registeredFunctionNames(c config) []string {
+	if c.Mode == "http" {
+		return []string{nodeFunctionName(c, cleanupFunc)}
+	}
 	return []string{
 		withPrefix(c.TaskPrefix, generateFunc),
 		nodeFunctionName(c, statusFunc),
@@ -380,6 +387,10 @@ func registeredFunctionNames(c config) []string {
 
 func registerWorkerFuncs(worker *periodic.Worker, store *statusStore, manager *taskManager, c config) error {
 	functions := registeredFunctionNames(c)
+	cleanup := func(job periodic.Job) { handleCleanup(job, store, c) }
+	if c.Mode == "http" {
+		return addWorkerFunc(worker, functions[0], cleanup)
+	}
 	if err := addWorkerFunc(worker, functions[0], func(job periodic.Job) { handleGenerate(job, store, manager, c) }); err != nil {
 		return err
 	}
@@ -401,5 +412,5 @@ func registerWorkerFuncs(worker *periodic.Worker, store *statusStore, manager *t
 	if err := addWorkerFunc(worker, functions[6], func(job periodic.Job) { handleTerminate(job, store, manager, c) }); err != nil {
 		return err
 	}
-	return addWorkerFunc(worker, functions[7], func(job periodic.Job) { handleCleanup(job, store, c) })
+	return addWorkerFunc(worker, functions[7], cleanup)
 }

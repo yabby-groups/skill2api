@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"log"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -75,9 +73,7 @@ func (s *service) submit(req generateRequest, httpTask, auto bool, files []remot
 		return v, err
 	}
 	req.createdAt = v.CreatedAt
-	if !httpTask {
-		go scheduleCleanup(s.c, v.RequestID)
-	}
+	scheduleCleanup(s.c, v.RequestID)
 	if v.Transferring {
 		if !auto {
 			req.Environment = nil
@@ -149,6 +145,16 @@ func (s *service) resume(req resumeRequest) (taskStatus, error) {
 	if err := validateEnvironment(req.Environment); err != nil {
 		return v, err
 	}
+	v, err := s.claimResume(req, answer, extra)
+	if err != nil || v.Status == "failed" {
+		return v, err
+	}
+	scheduleCleanup(s.c, v.RequestID)
+	go executeResume(s.store, s.manager, s.c, req, v)
+	return v, nil
+}
+
+func (s *service) claimResume(req resumeRequest, answer, extra bool) (taskStatus, error) {
 	st := s.store
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -174,21 +180,10 @@ func (s *service) resume(req resumeRequest) (taskStatus, error) {
 	default:
 		return v, errConflict
 	}
-	if v.SessionID == "" {
-		return v, errSession
-	}
-	if v.HTTP && (answer || extra) {
+	if v.HTTP && v.SessionID != "" && (answer || extra) {
 		v.enqueue(req.Answer + req.Instruction)
 	}
-	v, err = st.continueUnlocked(v)
-	if err != nil {
-		return v, err
-	}
-	if !v.HTTP {
-		go scheduleCleanup(s.c, v.RequestID)
-	}
-	go executeResume(st, s.manager, s.c, req, v)
-	return v, nil
+	return st.continueUnlocked(v)
 }
 
 func (s *service) terminate(id string) (taskStatus, error) {
@@ -213,24 +208,4 @@ func (s *service) terminate(id string) (taskStatus, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	return v, removeDockerContainer(ctx, s.c, id)
-}
-
-func (s *service) sweep() {
-	interval := min(time.Hour, s.c.Retention)
-	for {
-		next := time.Now().Add(interval)
-		entries, err := os.ReadDir(s.store.root)
-		if err != nil {
-			log.Print("event=cleanup_scan_failed")
-		}
-		for _, entry := range entries {
-			if entry.IsDir() && validID(entry.Name()) && !s.manager.active(entry.Name()) {
-				result := s.store.cleanupHTTP(s.c, entry.Name(), time.Now().UTC(), false)
-				if !result.retryAt.IsZero() && result.retryAt.Before(next) {
-					next = result.retryAt
-				}
-			}
-		}
-		time.Sleep(time.Until(next))
-	}
 }

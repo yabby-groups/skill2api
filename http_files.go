@@ -181,9 +181,6 @@ func (s *service) endTransfer(id string, transferErr error, auto bool, env map[s
 		_, v.TransferError = fileError(transferErr)
 		st.emit(id, "error", fields{"message": v.TransferError})
 	}
-	if terminalStatus(v.Status) {
-		v.FinishedAt = nowUTC()
-	}
 	if auto && transferErr == nil {
 		_, e = s.queueUnlocked(v, env)
 	} else {

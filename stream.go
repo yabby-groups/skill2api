@@ -18,6 +18,7 @@ type codexStream struct {
 	session    string
 	failed     bool
 	hasMessage bool
+	hasUsage   bool
 	input      inputRequest
 	needed     bool
 	parseErr   error
@@ -69,7 +70,11 @@ func (s *codexStream) stdout(line []byte, session func(string)) (string, bool) {
 	var e struct {
 		Type   string `json:"type"`
 		Thread string `json:"thread_id"`
-		Item   struct {
+		Usage  *struct {
+			InputTokens  *int64 `json:"input_tokens"`
+			OutputTokens *int64 `json:"output_tokens"`
+		} `json:"usage"`
+		Item struct {
 			Type, Text, Status string
 			Changes            []struct{ Path, Kind string }
 		} `json:"item"`
@@ -84,6 +89,9 @@ func (s *codexStream) stdout(line []byte, session func(string)) (string, bool) {
 			session(e.Thread)
 		}
 	case "turn.started", "turn.completed":
+		// JSON mode reports usage on the completed turn instead of a stderr footer.
+		s.hasUsage = e.Type == "turn.completed" && e.Usage != nil &&
+			e.Usage.InputTokens != nil && e.Usage.OutputTokens != nil
 		s.emit("progress", fields{"phase": e.Type})
 	case "turn.failed":
 		s.failed = true

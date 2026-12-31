@@ -33,15 +33,8 @@ func main() {
 		runPeriodic(store, manager, c)
 		return
 	}
-	if c.Mode == "both" {
-		if c.periodicErr == nil {
-			go runPeriodic(store, manager, c)
-		} else {
-			log.Print("event=periodic_disabled reason=invalid_configuration")
-		}
-	}
+	go runPeriodic(store, manager, c)
 	svc := &service{store, manager, c}
-	go svc.sweep()
 	server := &http.Server{Addr: c.HTTPAddr, Handler: svc.routes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
 	log.Printf("event=http_listen addr=%s", c.HTTPAddr)
 	log.Fatal(server.ListenAndServe())

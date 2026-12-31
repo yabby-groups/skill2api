@@ -38,6 +38,7 @@ func TestEncryptedUserKey(t *testing.T) {
 	if err = os.WriteFile(path, encoded, 0600); err != nil {
 		t.Fatal(err)
 	}
+	configureTestPeriodic(t)
 	t.Setenv("SKILL2API_MODE", "http")
 	t.Setenv("SKILL2API_BYOK", "true")
 	t.Setenv("SKILL2API_BYOK_PRIVATE_KEY_FILE", path)
@@ -135,44 +136,38 @@ echo '{"type":"turn.completed"}'
 
 func TestHTTPRetentionAndBusyDeletion(t *testing.T) {
 	s := testService(t)
-	t.Setenv("SKILL2API_MODE", "http")
-	t.Setenv("SKILL2API_OUTPUT_ROOT", s.store.root)
-	t.Setenv("SKILL2API_RETENTION_SECONDS", "")
-	cfg, err := newConfig()
-	if err != nil || cfg.Retention != 24*time.Hour {
-		t.Fatal("expected 24 hour default")
-	}
-	s.c.Retention = cfg.Retention
+	finished := time.Now().UTC().Add(-time.Hour)
+	deadline := finished.Add(24 * time.Hour)
 	for _, status := range []string{"created", "interrupted", "waiting_for_input", "succeeded", "terminated", "failed", "queued", "running"} {
 		id := "test-" + status
 		v := taskStatus{RequestID: id, HTTP: true, CreatedAt: nowUTC(), Status: status, OutputDir: filepath.Join(s.store.root, id, "workspace")}
 		if terminalStatus(status) {
-			v.FinishedAt = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+			v.FinishedAt = finished.Format(time.RFC3339Nano)
 		}
 		if err := s.store.create(v, false); err != nil {
 			t.Fatal(err)
 		}
-		v, err = s.lookup(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		stamp := v.FinishedAt
-		if stamp == "" {
-			stamp = v.UpdatedAt
-		}
-		start, err := time.Parse(time.RFC3339Nano, stamp)
-		if err != nil {
-			t.Fatal(err)
-		}
-		deadline := start.Add(24 * time.Hour)
-		if status == "queued" || status == "running" {
-			request(t, s, "DELETE", "/v1/tasks/"+id, "", 409)
-			if got := s.store.cleanupHTTP(s.c, id, deadline, false); got.Status != "deferred" {
-				t.Fatal(status, got)
+		if !terminalStatus(status) {
+			now := finished.Add(30 * 24 * time.Hour)
+			got := s.store.cleanup(s.c, id, now)
+			if delay, retry := cleanupRescheduleDelay(got, now); got.Status != "deferred" || !retry || delay != 86400 {
+				t.Fatal(status, got, delay)
+			}
+			if status == "queued" || status == "running" {
+				request(t, s, "DELETE", "/v1/tasks/"+id, "", 409)
+			} else {
+				request(t, s, "DELETE", "/v1/tasks/"+id, "", 200)
 			}
 			continue
 		}
-		if got := s.store.cleanupHTTP(s.c, id, deadline.Add(-time.Nanosecond), false); got.Status != "not_due" || !got.retryAt.Equal(deadline) {
+		if _, err := s.beginTransfer(id); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.store.cleanup(s.c, id, deadline); got.Status != "deferred" {
+			t.Fatal(status, got)
+		}
+		s.endTransfer(id, nil, false, nil)
+		if got := s.store.cleanup(s.c, id, deadline.Add(-time.Nanosecond)); got.Status != "not_due" || !got.retryAt.Equal(deadline) {
 			t.Fatal(status, got)
 		}
 		release, err := s.store.pinFiles(v)
@@ -180,11 +175,11 @@ func TestHTTPRetentionAndBusyDeletion(t *testing.T) {
 			t.Fatal(err)
 		}
 		request(t, s, "DELETE", "/v1/tasks/"+id, "", 409)
-		if got := s.store.cleanupHTTP(s.c, id, deadline, false); got.Status != "deferred" {
+		if got := s.store.cleanup(s.c, id, deadline); got.Status != "deferred" {
 			t.Fatal(status, got)
 		}
 		release()
-		if got := s.store.cleanupHTTP(s.c, id, deadline, false); got.Status != "deleted" {
+		if got := s.store.cleanup(s.c, id, deadline); got.Status != "deleted" {
 			t.Fatal(status, got)
 		}
 	}

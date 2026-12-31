@@ -29,7 +29,6 @@ func newConfig() (config, error) {
 	httpAddr := firstEnvDefault("SKILL2API_HTTP_ADDR", "127.0.0.1:8080")
 	key := strings.TrimSpace(os.Getenv("SKILL2API_HTTP_API_KEY"))
 	origins := map[string]bool{}
-	retention := envDuration("SKILL2API_RETENTION_SECONDS", retentionAge)
 	if runMode != "periodic" {
 		host, _, err := net.SplitHostPort(httpAddr)
 		if err != nil {
@@ -37,9 +36,6 @@ func newConfig() (config, error) {
 		}
 		if key == "" && host != "localhost" && !net.ParseIP(host).IsLoopback() {
 			return config{}, errors.New("SKILL2API_HTTP_API_KEY required outside loopback")
-		}
-		if retention <= 0 {
-			return config{}, errors.New("SKILL2API_RETENTION_SECONDS must be positive")
 		}
 		for _, raw := range strings.Split(os.Getenv("SKILL2API_FETCH_ALLOWED_ORIGINS"), ",") {
 			raw = strings.TrimSpace(raw)
@@ -54,7 +50,13 @@ func newConfig() (config, error) {
 		}
 	}
 	addr := strings.TrimRight(strings.TrimSpace(os.Getenv("PERIODIC_PORT")), "/")
+	if addr == "" {
+		return config{}, errors.New("PERIODIC_PORT is required")
+	}
 	nodeID := strings.TrimSpace(os.Getenv("SKILL2API_NODE_ID"))
+	if !validID(nodeID) {
+		return config{}, errors.New("SKILL2API_NODE_ID must be a safe non-empty identifier")
+	}
 	root, err := filepath.Abs(strings.TrimSpace(os.Getenv("SKILL2API_OUTPUT_ROOT")))
 	if err != nil || root == "." || strings.TrimSpace(os.Getenv("SKILL2API_OUTPUT_ROOT")) == "" {
 		return config{}, errors.New("SKILL2API_OUTPUT_ROOT is required")
@@ -65,26 +67,17 @@ func newConfig() (config, error) {
 	}
 	priv := strings.TrimSpace(os.Getenv("PERIODIC_RSA_PRIVATE_KEY_PATH"))
 	pub := strings.TrimSpace(os.Getenv("PERIODIC_RSA_PUBLIC_KEY_PATH"))
-	mode := protocol.ModePlain
-	var periodicErr error
-	if runMode != "http" {
-		mode, periodicErr = parseRSAMode(os.Getenv("PERIODIC_RSA_MODE"))
-		switch {
-		case addr == "":
-			periodicErr = errors.New("PERIODIC_PORT is required")
-		case !validID(nodeID):
-			periodicErr = errors.New("SKILL2API_NODE_ID must be a safe non-empty identifier")
-		case periodicErr == nil && mode != protocol.ModePlain && (priv == "" || pub == ""):
-			periodicErr = errors.New("generation RSA key paths are required unless plain mode is selected")
-		}
-		if runMode == "periodic" && periodicErr != nil {
-			return config{}, periodicErr
-		}
+	mode, err := parseRSAMode(os.Getenv("PERIODIC_RSA_MODE"))
+	if err != nil {
+		return config{}, err
+	}
+	if mode != protocol.ModePlain && (priv == "" || pub == "") {
+		return config{}, errors.New("generation RSA key paths are required unless plain mode is selected")
 	}
 	// Video-generation skills can legitimately spend hours waiting on remote providers.
 	timeout := envDuration("SKILL2API_CODEX_TIMEOUT_SECONDS", 6*time.Hour)
-	if timeout < 0 {
-		return config{}, errors.New("SKILL2API_CODEX_TIMEOUT_SECONDS must be nonnegative")
+	if timeout <= 0 {
+		return config{}, errors.New("SKILL2API_CODEX_TIMEOUT_SECONDS must be positive")
 	}
 	limit := envInt("SKILL2API_MAX_OUTPUT_BYTES", maxOutput)
 	if limit < 1024 {
@@ -133,7 +126,6 @@ func newConfig() (config, error) {
 		HTTPAddr:     httpAddr,
 		APIKey:       key,
 		FetchOrigins: origins,
-		Retention:    retention, periodicErr: periodicErr,
 		PeriodicAddr: addr,
 		TaskPrefix:   strings.TrimSpace(os.Getenv("TASK_PREFIX")),
 		NodeID:       nodeID,

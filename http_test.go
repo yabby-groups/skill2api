@@ -14,24 +14,42 @@ import (
 	"time"
 )
 
-func TestStandaloneConfig(t *testing.T) {
+func configureTestPeriodic(t *testing.T) {
+	t.Helper()
+	t.Setenv("PERIODIC_PORT", "unix://"+filepath.Join(t.TempDir(), "periodic.sock"))
+	t.Setenv("SKILL2API_NODE_ID", "node-a")
+	t.Setenv("PERIODIC_RSA_MODE", "0")
+}
+
+func TestHTTPCleanupConfig(t *testing.T) {
 	t.Setenv("SKILL2API_MODE", "http")
 	t.Setenv("SKILL2API_OUTPUT_ROOT", t.TempDir())
 	t.Setenv("SKILL2API_HTTP_ADDR", "")
 	t.Setenv("SKILL2API_HTTP_API_KEY", "")
-	t.Setenv("SKILL2API_CODEX_TIMEOUT_SECONDS", "0")
+	t.Setenv("SKILL2API_CODEX_TIMEOUT_SECONDS", "")
 	t.Setenv("PERIODIC_PORT", "")
-	t.Setenv("PERIODIC_RSA_MODE", "unused")
-	if c, err := newConfig(); err != nil || c.Timeout != 0 || c.HTTPAddr != "127.0.0.1:8080" {
-		t.Fatalf("standalone config: %v", err)
+	if _, err := newConfig(); err == nil || !strings.Contains(err.Error(), "PERIODIC_PORT") {
+		t.Fatalf("missing cleanup endpoint: %v", err)
 	}
+	configureTestPeriodic(t)
+	t.Setenv("TASK_PREFIX", "test-")
+	if c, err := newConfig(); err != nil || c.Timeout != 6*time.Hour || c.HTTPAddr != "127.0.0.1:8080" {
+		t.Fatalf("http config: %v", err)
+	} else if names := registeredFunctionNames(c); len(names) != 1 || names[0] != "test-skill2api_cleanup:node-a" {
+		t.Fatalf("unexpected HTTP worker functions: %v", names)
+	}
+	t.Setenv("SKILL2API_CODEX_TIMEOUT_SECONDS", "0")
+	if _, err := newConfig(); err == nil || !strings.Contains(err.Error(), "SKILL2API_CODEX_TIMEOUT_SECONDS") {
+		t.Fatalf("zero timeout accepted: %v", err)
+	}
+	t.Setenv("SKILL2API_CODEX_TIMEOUT_SECONDS", "21600")
 	t.Setenv("SKILL2API_HTTP_ADDR", ":8080")
 	if _, err := newConfig(); err == nil {
 		t.Fatal("external listener without authentication")
 	}
 	t.Setenv("SKILL2API_HTTP_API_KEY", "local-test")
 	t.Setenv("SKILL2API_MODE", "both")
-	if c, err := newConfig(); err != nil || c.periodicErr == nil {
+	if _, err := newConfig(); err != nil {
 		t.Fatal("unavailable Periodic disabled HTTP")
 	}
 }
@@ -39,7 +57,6 @@ func TestStandaloneConfig(t *testing.T) {
 func testService(t *testing.T) *service {
 	c, root := testConfig(t)
 	c.APIKey = "local-test"
-	c.Retention = time.Hour
 	return &service{&statusStore{root: root}, newTaskManager(), c}
 }
 
@@ -118,7 +135,7 @@ echo '{"type":"turn.completed"}'
 	if !strings.Contains(logs, "finished") || !strings.Contains(logs, "message_applied") {
 		t.Fatal("incomplete public log")
 	}
-	if got := s.store.cleanupHTTP(s.c, "one", time.Now().Add(2*time.Hour), false); got.Status != "deleted" {
+	if got := s.store.cleanup(s.c, "one", time.Now().Add(24*time.Hour)); got.Status != "deleted" {
 		t.Fatal(got)
 	}
 }
@@ -181,5 +198,67 @@ func TestFetchRedirectGuard(t *testing.T) {
 	}
 	if strings.Contains(request(t, s, "GET", "/v1/tasks/one/logs", "", 200), "sig=private") {
 		t.Fatal("signed query leaked")
+	}
+}
+
+func TestHTTPDockerInterruptionAndResume(t *testing.T) {
+	s := testService(t)
+	s.c.CodexDocker = true
+	s.c.CodexDockerBin = filepath.Join(s.store.root, "fake-docker")
+	script := `#!/bin/sh
+cat >/dev/null
+echo '{"type":"thread.started","thread_id":"thread-1"}'
+case "$*" in
+*resume*) echo '{"type":"turn.completed","usage":{"input_tokens":17,"output_tokens":4}}';;
+*) echo '{"type":"turn.completed"}';;
+esac
+`
+	if err := os.WriteFile(s.c.CodexDockerBin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	request(t, s, "POST", "/v1/tasks", `{"request_id":"job","skill_name":"demo","prompt":"Run","auto_start":true}`, 202)
+	v := waitFor(t, s, "job", "interrupted")
+	if v.FinishedAt != "" || v.SessionID != "thread-1" {
+		t.Fatalf("unexpected interrupted task: %+v", v)
+	}
+	if got := s.store.cleanup(s.c, "job", time.Now().Add(48*time.Hour)); got.Status != "deferred" {
+		t.Fatal(got)
+	}
+	request(t, s, "POST", "/v1/tasks/job/resume", `{}`, 202)
+	if v = waitFor(t, s, "job", "succeeded"); v.FinishedAt == "" {
+		t.Fatal("missing completion time")
+	}
+}
+
+func TestWaitingWithoutSessionFailsOnAnswer(t *testing.T) {
+	s := testService(t)
+	v := taskStatus{RequestID: "job", Status: "waiting_for_input", Question: "Next?", HTTP: true,
+		OutputDir: filepath.Join(s.store.root, "job", "workspace")}
+	if err := s.store.create(v, false); err != nil {
+		t.Fatal(err)
+	}
+	request(t, s, "POST", "/v1/tasks/job/resume", `{"answer":"yes"}`, 202)
+	got, err := s.lookup("job")
+	if err != nil || got.Status != "failed" || got.Error != "Codex session ID is missing" || got.FinishedAt == "" || got.Question != "" {
+		t.Fatalf("unexpected task: %+v, %v", got, err)
+	}
+}
+
+func TestFileListingFailureFailsTask(t *testing.T) {
+	s := testService(t)
+	s.c.CodexBin = filepath.Join(s.store.root, "fake-codex")
+	workspace := filepath.Join(s.store.root, "job", "workspace")
+	t.Setenv("TEST_WORKSPACE", workspace)
+	if err := os.WriteFile(s.c.CodexBin, []byte("#!/bin/sh\ncat >/dev/null\nmv \"$TEST_WORKSPACE\" \"$TEST_WORKSPACE.moved\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	v := taskStatus{RequestID: "job", HTTP: true, OutputDir: workspace, Status: "queued", SkillName: "demo"}
+	if err := s.store.create(v, false); err != nil {
+		t.Fatal(err)
+	}
+	execute(s.store, s.manager, s.c, generateRequest{RequestID: "job", SkillName: "demo", OutputDir: workspace})
+	got, err := s.store.read("job")
+	if err != nil || got.Status != "failed" || got.FinishedAt == "" || !strings.Contains(got.Error, workspace) {
+		t.Fatalf("unexpected task: %+v, %v", got, err)
 	}
 }
