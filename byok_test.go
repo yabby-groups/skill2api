@@ -38,7 +38,8 @@ func TestEncryptedUserKey(t *testing.T) {
 	if err = os.WriteFile(path, encoded, 0600); err != nil {
 		t.Fatal(err)
 	}
-	configureTestPeriodic(t)
+	t.Setenv("PERIODIC_PORT", "")
+	t.Setenv("SKILL2API_NODE_ID", "")
 	t.Setenv("SKILL2API_MODE", "http")
 	t.Setenv("SKILL2API_BYOK", "true")
 	t.Setenv("SKILL2API_BYOK_PRIVATE_KEY_FILE", path)

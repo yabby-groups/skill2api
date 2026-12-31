@@ -7,9 +7,9 @@ task service directly. Use one process per output root.
 ## Direct HTTP with an encrypted user API key
 
 Clients fetch the worker address and its public key together from Myna
-over HTTPS. Clients send all task requests directly to the worker. The worker
-uses Periodic only for delayed cleanup in HTTP mode. Keep the existing
-`PERIODIC_PORT`, `SKILL2API_NODE_ID`, `TASK_PREFIX` and Periodic RSA settings.
+over HTTPS. Clients send all task requests directly to the worker. In HTTP
+mode the worker handles delayed cleanup locally. No Periodic server,
+node ID or Periodic credentials are required.
 
 Keep a persistent RSA private key on the worker outside the output and
 skills directories. Generate it once with permissions 0600. Publish its
@@ -91,7 +91,7 @@ A busy task returns 409. A completed deletion returns
 
 ## Start HTTP
 
-Configure [Periodic](#periodic-prerequisites) for cleanup. Build with Go 1.25.4 or newer. Install a Codex CLI supporting `exec --json`
+Build with Go 1.25.4 or newer. Install a Codex CLI supporting `exec --json`
 and `exec resume`, configure provider authentication for the worker, and install
 at least one `skills/<name>/SKILL.md`. The example assumes a local authenticated
 Codex setup. The worker assigns a dedicated HOME to each task. An explicitly
@@ -115,7 +115,7 @@ export SKILL2API_HTTP_ADDR=127.0.0.1:8080
 
 | Variable | Behavior |
 | --- | --- |
-| `SKILL2API_MODE` | `periodic` by default. `http` registers only the cleanup function with Periodic. `both` registers all Periodic functions and serves HTTP. HTTP remains available during connection retries. |
+| `SKILL2API_MODE` | `periodic` by default. `http` runs independently and ignores Periodic settings. `both` registers all Periodic functions and serves HTTP. HTTP remains available during connection retries. |
 | `SKILL2API_HTTP_ADDR` | Default `127.0.0.1:8080`. A non-loopback listener requires a key. |
 | `SKILL2API_HTTP_API_KEY` | In HTTP mode without BYOK, all routes with a configured key require `Authorization: Bearer <key>`. Without it only direct local clients without Origin are accepted. Set a key behind a proxy and terminate TLS before exposing the service externally. One key grants access to all HTTP tasks. |
 | `SKILL2API_FETCH_ALLOWED_ORIGINS` | Comma-separated exact internal origins such as `https://files.internal:8443,http://127.0.0.1:9001`. Empty by default. No paths, wildcards or credentials. |
@@ -259,11 +259,10 @@ limits never set a task budget.
 
 ## Periodic prerequisites
 
-- All modes require `PERIODIC_PORT` and a unique, stable `SKILL2API_NODE_ID`.
+- Only `periodic` and `both` require `PERIODIC_PORT` and a unique, stable `SKILL2API_NODE_ID`.
   Set `PERIODIC_RSA_PRIVATE_KEY_PATH` and `PERIODIC_RSA_PUBLIC_KEY_PATH`
   unless the server uses plain mode (`PERIODIC_RSA_MODE=0`).
-- HTTP mode registers only `skill2api_cleanup:<node_id>`. The other modes
-  register the shared `skill2api_generate` entrypoint and these functions:
+- These modes register the shared `skill2api_generate` entrypoint and these functions:
   `skill2api_status:<node_id>`, `skill2api_file:<node_id>`,
   `skill2api_file_delivery:<node_id>`,
   `skill2api_file_delivery_status:<node_id>`, `skill2api_resume:<node_id>`,
@@ -558,23 +557,18 @@ kept; termination only updates the task state.
 
 ## Cleanup Expired Tasks
 
-On creation and resume, Skill2API schedules a Periodic cleanup job for
-24 hours later. Its name is the request ID. It carries no task payload.
-If scheduling fails, the worker logs the failure and continues. Existing
-HTTP tasks without a scheduled job can be submitted individually:
+Creation and resume schedule a cleanup check 24 hours later. Each HTTP
+task has one local timer. On startup the worker restores timers from the
+existing task status files and checks overdue tasks immediately. Deleting a
+task cancels its timer. Periodic tasks keep their node-specific cleanup jobs.
 
-```bash
-periodic submit skill2api_cleanup:node-a request-1
-```
-
-It deletes `succeeded`, `failed`, and `terminated` tasks, including
+Both transports use the same rules. Cleanup deletes `succeeded`, `failed`, and `terminated` tasks, including
 `status.json`, logs, generated files, and the private per-request Codex home
 containing the resumable session. These tasks must have a valid `finished_at`.
 If less than 24 hours have passed since completion, the job reschedules for
 the remaining time rounded up to whole seconds. Uploads and downloads leave
 `finished_at` intact. For every nonterminal state, including drafts, interrupted
-tasks and tasks waiting for input, the job calls `SchedLater(86400)` and checks
-again one day later. There is no age limit for nonterminal tasks.
+tasks and tasks waiting for input, the next check runs one day later. There is no age limit for nonterminal tasks.
 
 Cleanup requires a dedicated output directory, `<request_id>/workspace` for
 HTTP or `<request_id>` for Periodic. Custom directories are skipped to protect

@@ -215,11 +215,12 @@ type config struct {
 }
 
 type statusStore struct {
-	readers  map[string]int
-	stopping map[string]bool
-	root     string
-	eventsMu sync.Mutex
-	mu       sync.Mutex
+	httpTimers map[string]*time.Timer
+	readers    map[string]int
+	stopping   map[string]bool
+	root       string
+	eventsMu   sync.Mutex
+	mu         sync.Mutex
 }
 
 type taskManager struct {

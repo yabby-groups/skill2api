@@ -20,7 +20,7 @@ func main() {
 		panic(err)
 	}
 	log.Printf("event=skill2api_starting output_root=%s skills_dir=%s task_prefix=%s node_id=%s timeout_seconds=%d", c.OutputRoot, c.SkillsDir, c.TaskPrefix, c.NodeID, int(c.Timeout.Seconds()))
-	store := &statusStore{root: c.OutputRoot}
+	store := newStatusStore(c)
 	manager := newTaskManager()
 	if err := os.MkdirAll(c.OutputRoot, 0750); err != nil {
 		panic(err)
@@ -33,7 +33,9 @@ func main() {
 		runPeriodic(store, manager, c)
 		return
 	}
-	go runPeriodic(store, manager, c)
+	if c.Mode == "both" {
+		go runPeriodic(store, manager, c)
+	}
 	svc := &service{store, manager, c}
 	server := &http.Server{Addr: c.HTTPAddr, Handler: svc.routes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
 	log.Printf("event=http_listen addr=%s", c.HTTPAddr)

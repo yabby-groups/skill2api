@@ -11,15 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
-
-func configureTestPeriodic(t *testing.T) {
-	t.Helper()
-	t.Setenv("PERIODIC_PORT", "unix://"+filepath.Join(t.TempDir(), "periodic.sock"))
-	t.Setenv("SKILL2API_NODE_ID", "node-a")
-	t.Setenv("PERIODIC_RSA_MODE", "0")
-}
 
 func TestHTTPCleanupConfig(t *testing.T) {
 	t.Setenv("SKILL2API_MODE", "http")
@@ -28,15 +22,10 @@ func TestHTTPCleanupConfig(t *testing.T) {
 	t.Setenv("SKILL2API_HTTP_API_KEY", "")
 	t.Setenv("SKILL2API_CODEX_TIMEOUT_SECONDS", "")
 	t.Setenv("PERIODIC_PORT", "")
-	if _, err := newConfig(); err == nil || !strings.Contains(err.Error(), "PERIODIC_PORT") {
-		t.Fatalf("missing cleanup endpoint: %v", err)
-	}
-	configureTestPeriodic(t)
-	t.Setenv("TASK_PREFIX", "test-")
+	t.Setenv("SKILL2API_NODE_ID", "")
+	t.Setenv("PERIODIC_RSA_MODE", "unused")
 	if c, err := newConfig(); err != nil || c.Timeout != 6*time.Hour || c.HTTPAddr != "127.0.0.1:8080" {
 		t.Fatalf("http config: %v", err)
-	} else if names := registeredFunctionNames(c); len(names) != 1 || names[0] != "test-skill2api_cleanup:node-a" {
-		t.Fatalf("unexpected HTTP worker functions: %v", names)
 	}
 	t.Setenv("SKILL2API_CODEX_TIMEOUT_SECONDS", "0")
 	if _, err := newConfig(); err == nil || !strings.Contains(err.Error(), "SKILL2API_CODEX_TIMEOUT_SECONDS") {
@@ -49,15 +38,28 @@ func TestHTTPCleanupConfig(t *testing.T) {
 	}
 	t.Setenv("SKILL2API_HTTP_API_KEY", "local-test")
 	t.Setenv("SKILL2API_MODE", "both")
+	t.Setenv("PERIODIC_PORT", "unix://"+filepath.Join(t.TempDir(), "periodic.sock"))
+	t.Setenv("SKILL2API_NODE_ID", "node-a")
+	t.Setenv("PERIODIC_RSA_MODE", "0")
 	if _, err := newConfig(); err != nil {
 		t.Fatal("unavailable Periodic disabled HTTP")
 	}
 }
 
 func testService(t *testing.T) *service {
-	c, root := testConfig(t)
+	c, _ := testConfig(t)
 	c.APIKey = "local-test"
-	return &service{&statusStore{root: root}, newTaskManager(), c}
+	c.Mode = "http"
+	st := newStatusStore(c)
+	t.Cleanup(func() {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		for id, timer := range st.httpTimers {
+			timer.Stop()
+			delete(st.httpTimers, id)
+		}
+	})
+	return &service{st, newTaskManager(), c}
 }
 
 func request(t *testing.T, s *service, method, path, body string, code int) string {
@@ -261,4 +263,86 @@ func TestFileListingFailureFailsTask(t *testing.T) {
 	if err != nil || got.Status != "failed" || got.FinishedAt == "" || !strings.Contains(got.Error, workspace) {
 		t.Fatalf("unexpected task: %+v, %v", got, err)
 	}
+}
+
+func cleanupTimer(st *statusStore, id string) *time.Timer {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.httpTimers[id]
+}
+
+func TestHTTPLocalCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := testService(t)
+		request(t, s, "POST", "/v1/tasks", `{"request_id":"job","skill_name":"demo","prompt":"Run"}`, 202)
+		timer := cleanupTimer(s.store, "job")
+		if timer == nil {
+			t.Fatal("missing local timer")
+		}
+		time.Sleep(24 * time.Hour)
+		synctest.Wait()
+		if next := cleanupTimer(s.store, "job"); next == nil || next == timer {
+			t.Fatal("draft was not deferred")
+		}
+		time.Sleep(2 * time.Hour)
+		v, err := s.lookup("job")
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.Status, v.FinishedAt, v.SessionID = "succeeded", nowUTC(), "thread"
+		if err := s.store.write(v); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(24*time.Hour - time.Second)
+		synctest.Wait()
+		if _, err := s.lookup("job"); err != nil {
+			t.Fatal("task removed before completion plus 24 hours")
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if _, err := os.Stat(filepath.Dir(v.OutputDir)); !os.IsNotExist(err) || cleanupTimer(s.store, "job") != nil {
+			t.Fatal("expired task or timer remains")
+		}
+	})
+}
+
+func TestHTTPCleanupAfterRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := testService(t)
+		for id, age := range map[string]time.Duration{"expired": 25, "recent": 23, "resume": 23} {
+			v := taskStatus{RequestID: id, HTTP: true, Status: "succeeded", SessionID: "thread",
+				FinishedAt: time.Now().Add(-age * time.Hour).Format(time.RFC3339Nano),
+				OutputDir:  filepath.Join(s.store.root, id, "workspace")}
+			if err := os.MkdirAll(v.OutputDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.store.write(v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.store.recoverRunning(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if _, err := s.lookup("expired"); !os.IsNotExist(err) {
+			t.Fatal("overdue task survived restart")
+		}
+		before := cleanupTimer(s.store, "resume")
+		if _, err := s.store.claimSucceeded("resume"); err != nil || before == nil || cleanupTimer(s.store, "resume") == before {
+			t.Fatal("resume did not replace the timer", err)
+		}
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if _, err := s.lookup("recent"); !os.IsNotExist(err) {
+			t.Fatal("restart extended retention")
+		}
+		if _, err := s.lookup("resume"); err != nil {
+			t.Fatal(err)
+		}
+		request(t, s, "POST", "/v1/tasks", `{"request_id":"draft","skill_name":"demo","prompt":"Run"}`, 202)
+		request(t, s, "DELETE", "/v1/tasks/draft", "", 200)
+		if cleanupTimer(s.store, "draft") != nil {
+			t.Fatal("manual deletion left a timer")
+		}
+	})
 }

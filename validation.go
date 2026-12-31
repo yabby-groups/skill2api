@@ -229,21 +229,32 @@ func (s *statusStore) recoverRunning() error {
 				return err
 			}
 		}
-		if v.Status != "running" && !(v.HTTP && v.Status == "queued") {
-			continue
+		if v.Status == "running" || v.HTTP && v.Status == "queued" {
+			v.setPending("failed")
+			v.Error = "worker interrupted"
+			if v.SessionID != "" {
+				v.Status = "interrupted"
+				v.FinishedAt = ""
+			} else {
+				v.Status = "failed"
+				v.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
+			}
+			log.Printf("event=skill2api_recover request_id=%s status=%s error=%q", v.RequestID, v.Status, v.Error)
+			if err := s.write(v); err != nil {
+				return err
+			}
 		}
-		v.setPending("failed")
-		v.Error = "worker interrupted"
-		if v.SessionID != "" {
-			v.Status = "interrupted"
-			v.FinishedAt = ""
-		} else {
-			v.Status = "failed"
-			v.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
-		}
-		log.Printf("event=skill2api_recover request_id=%s status=%s error=%q", v.RequestID, v.Status, v.Error)
-		if err := s.write(v); err != nil {
-			return err
+		if v.HTTP && s.httpTimers != nil && validID(v.RequestID) {
+			stamp := v.CreatedAt
+			if terminalStatus(v.Status) {
+				stamp = v.FinishedAt
+			} else if v.StartedAt != "" {
+				stamp = v.StartedAt
+			}
+			start, _ := time.Parse(time.RFC3339Nano, stamp)
+			s.mu.Lock()
+			s.scheduleHTTPUnlocked(v.RequestID, time.Until(start.Add(retentionAge)))
+			s.mu.Unlock()
 		}
 	}
 	return nil

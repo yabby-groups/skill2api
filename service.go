@@ -73,7 +73,9 @@ func (s *service) submit(req generateRequest, httpTask, auto bool, files []remot
 		return v, err
 	}
 	req.createdAt = v.CreatedAt
-	scheduleCleanup(s.c, v.RequestID)
+	if !v.HTTP {
+		scheduleCleanup(s.c, v.RequestID)
+	}
 	if v.Transferring {
 		if !auto {
 			req.Environment = nil
@@ -105,10 +107,14 @@ func (s *service) start(id string, restart bool, instruction string, env map[str
 func (s *service) queueUnlocked(v taskStatus, env map[string]string) (taskStatus, error) {
 	st := s.store
 	id := v.RequestID
+	restarting := v.Status != "created"
 	v.StartedAt = ""
 	v.Status, v.Error, v.FinishedAt, v.SessionID = "queued", "", "", ""
 	if err := st.writeUnlocked(v); err != nil {
 		return v, err
+	}
+	if restarting {
+		st.scheduleHTTPUnlocked(id, retentionAge)
 	}
 	go execute(st, s.manager, s.c, generateRequest{createdAt: v.CreatedAt, Environment: env, RequestID: id, SkillName: v.SkillName, Prompt: v.Prompt, Model: v.Model, OutputDir: v.OutputDir})
 	return v, nil
@@ -149,7 +155,9 @@ func (s *service) resume(req resumeRequest) (taskStatus, error) {
 	if err != nil || v.Status == "failed" {
 		return v, err
 	}
-	scheduleCleanup(s.c, v.RequestID)
+	if !v.HTTP {
+		scheduleCleanup(s.c, v.RequestID)
+	}
 	go executeResume(s.store, s.manager, s.c, req, v)
 	return v, nil
 }

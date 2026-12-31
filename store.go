@@ -12,6 +12,14 @@ import (
 	"time"
 )
 
+func newStatusStore(c config) *statusStore {
+	s := &statusStore{root: c.OutputRoot}
+	if c.Mode != "periodic" {
+		s.httpTimers = make(map[string]*time.Timer)
+	}
+	return s
+}
+
 func (s *statusStore) path(id string) string { return filepath.Join(s.root, id, "status.json") }
 func (s *statusStore) deliveryDir(id string) string {
 	return filepath.Join(s.root, id, ".skill2api-deliveries")
@@ -197,6 +205,7 @@ func (s *statusStore) create(v taskStatus, force bool) error {
 			os.RemoveAll(dir)
 			return err
 		}
+		s.scheduleHTTPUnlocked(v.RequestID, retentionAge)
 		return nil
 	}
 	return s.writeUnlocked(v)
@@ -252,6 +261,9 @@ func (s *statusStore) continueUnlocked(v taskStatus) (taskStatus, error) {
 	v.FinishedAt, v.Error, v.Question, v.Options, v.Phase, v.Stdout, v.Stderr = "", "", "", nil, "", "", ""
 	if err := s.writeUnlocked(v); err != nil {
 		return taskStatus{}, err
+	}
+	if v.HTTP {
+		s.scheduleHTTPUnlocked(v.RequestID, retentionAge)
 	}
 	return v, nil
 }
@@ -359,6 +371,32 @@ func scheduleCleanup(c config, requestID string) {
 	log.Printf("event=skill2api_cleanup request_id=%s result=scheduled", requestID)
 }
 
+// Only the current timer may delete or reschedule a task. Stop alone cannot
+// prevent an already fired callback from running after resume or ID reuse.
+func (s *statusStore) scheduleHTTPUnlocked(id string, delay time.Duration) {
+	if s.httpTimers == nil {
+		return
+	}
+	if prev := s.httpTimers[id]; prev != nil {
+		prev.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.httpTimers[id] != timer {
+			return
+		}
+		delete(s.httpTimers, id)
+		now := time.Now().UTC()
+		result := s.cleanUnlocked(config{OutputRoot: s.root}, id, now, false)
+		if seconds, retry := cleanupRescheduleDelay(result, now); retry {
+			s.scheduleHTTPUnlocked(id, time.Duration(seconds)*time.Second)
+		}
+	})
+	s.httpTimers[id] = timer
+}
+
 // removeTaskData keeps statusPath until every other task artifact is gone, so a
 // failed cleanup can be retried with the same request ID.
 func removeTaskData(taskDir, statusPath string, removeAll func(string) error) error {
@@ -388,7 +426,10 @@ func (s *statusStore) cleanup(c config, id string, now time.Time) cleanupRespons
 func (s *statusStore) clean(c config, id string, now time.Time, manual bool) cleanupResponse {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.cleanUnlocked(c, id, now, manual)
+}
 
+func (s *statusStore) cleanUnlocked(c config, id string, now time.Time, manual bool) cleanupResponse {
 	result := cleanupResponse{RequestID: id}
 	v, err := s.readUnlocked(id)
 	if errors.Is(err, os.ErrNotExist) {
@@ -435,6 +476,10 @@ func (s *statusStore) clean(c config, id string, now time.Time, manual bool) cle
 		log.Printf("event=skill2api_cleanup request_id=%s result=data_remove_failed error=%q", id, err)
 		result.Status, result.Error = "failed", "remove task data"
 		return result
+	}
+	if timer := s.httpTimers[id]; timer != nil {
+		timer.Stop()
+		delete(s.httpTimers, id)
 	}
 	log.Printf("event=skill2api_cleanup request_id=%s result=deleted", id)
 	result.Status = "deleted"

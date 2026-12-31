@@ -49,14 +49,6 @@ func newConfig() (config, error) {
 			origins[origin(u)] = true
 		}
 	}
-	addr := strings.TrimRight(strings.TrimSpace(os.Getenv("PERIODIC_PORT")), "/")
-	if addr == "" {
-		return config{}, errors.New("PERIODIC_PORT is required")
-	}
-	nodeID := strings.TrimSpace(os.Getenv("SKILL2API_NODE_ID"))
-	if !validID(nodeID) {
-		return config{}, errors.New("SKILL2API_NODE_ID must be a safe non-empty identifier")
-	}
 	root, err := filepath.Abs(strings.TrimSpace(os.Getenv("SKILL2API_OUTPUT_ROOT")))
 	if err != nil || root == "." || strings.TrimSpace(os.Getenv("SKILL2API_OUTPUT_ROOT")) == "" {
 		return config{}, errors.New("SKILL2API_OUTPUT_ROOT is required")
@@ -64,15 +56,6 @@ func newConfig() (config, error) {
 	skills := strings.TrimSpace(os.Getenv("SKILL2API_SKILLS_DIR"))
 	if skills == "" {
 		skills = "skills"
-	}
-	priv := strings.TrimSpace(os.Getenv("PERIODIC_RSA_PRIVATE_KEY_PATH"))
-	pub := strings.TrimSpace(os.Getenv("PERIODIC_RSA_PUBLIC_KEY_PATH"))
-	mode, err := parseRSAMode(os.Getenv("PERIODIC_RSA_MODE"))
-	if err != nil {
-		return config{}, err
-	}
-	if mode != protocol.ModePlain && (priv == "" || pub == "") {
-		return config{}, errors.New("generation RSA key paths are required unless plain mode is selected")
 	}
 	// Video-generation skills can legitimately spend hours waiting on remote providers.
 	timeout := envDuration("SKILL2API_CODEX_TIMEOUT_SECONDS", 6*time.Hour)
@@ -123,15 +106,9 @@ func newConfig() (config, error) {
 		return config{}, errors.New("SKILL2API_UPLOAD_BASE_URL must be an absolute URL")
 	}
 	c := config{Mode: runMode,
-		HTTPAddr:     httpAddr,
-		APIKey:       key,
-		FetchOrigins: origins,
-		PeriodicAddr: addr,
-		TaskPrefix:   strings.TrimSpace(os.Getenv("TASK_PREFIX")),
-		NodeID:       nodeID,
-		RSA: protocol.RSAConnParam{Mode: mode,
-			PrivateKeyPath:      priv,
-			ServerPublicKeyPath: pub},
+		HTTPAddr:          httpAddr,
+		APIKey:            key,
+		FetchOrigins:      origins,
 		OutputRoot:        root,
 		SkillsDir:         skills,
 		CodexBin:          firstEnvDefault("SKILL2API_CODEX_BIN", "codex"),
@@ -146,6 +123,26 @@ func newConfig() (config, error) {
 		Timeout:           timeout,
 		MaxOutput:         limit,
 		MaxFileBytes:      fileLimit,
+	}
+	if runMode != "http" {
+		c.PeriodicAddr = strings.TrimRight(strings.TrimSpace(os.Getenv("PERIODIC_PORT")), "/")
+		if c.PeriodicAddr == "" {
+			return config{}, errors.New("PERIODIC_PORT is required")
+		}
+		c.NodeID = strings.TrimSpace(os.Getenv("SKILL2API_NODE_ID"))
+		if !validID(c.NodeID) {
+			return config{}, errors.New("SKILL2API_NODE_ID must be a safe non-empty identifier")
+		}
+		c.TaskPrefix = strings.TrimSpace(os.Getenv("TASK_PREFIX"))
+		c.RSA.Mode, err = parseRSAMode(os.Getenv("PERIODIC_RSA_MODE"))
+		if err != nil {
+			return config{}, err
+		}
+		c.RSA.PrivateKeyPath = strings.TrimSpace(os.Getenv("PERIODIC_RSA_PRIVATE_KEY_PATH"))
+		c.RSA.ServerPublicKeyPath = strings.TrimSpace(os.Getenv("PERIODIC_RSA_PUBLIC_KEY_PATH"))
+		if c.RSA.Mode != protocol.ModePlain && (c.RSA.PrivateKeyPath == "" || c.RSA.ServerPublicKeyPath == "") {
+			return config{}, errors.New("generation RSA key paths are required unless plain mode is selected")
+		}
 	}
 	if byok {
 		if err := validateBYOK(c); err != nil {
