@@ -6,9 +6,9 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
-import mimetypes
+import http.client
 import os
-import posixpath
+import shutil
 import re
 import stat
 import sys
@@ -24,13 +24,12 @@ from typing import Any
 
 DEFAULT_BASE_URL = "https://huabot.com"
 DEFAULT_CLIENT_ID = "kRP-pREgGsmqLNlFeWKiJDGmS7JbSJob"
-SCOPES = "files:upload skill2api offline_access"
+SCOPES = "skill2api offline_access"
 DEFAULT_TOKEN_FILE = (
     Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
     / "skill2api-http"
     / "token.json"
 )
-MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\(\s*([^)]*?)\s*\)")
 TOKEN_REFRESH_LEEWAY_SECONDS = 60
 
 
@@ -125,20 +124,6 @@ def remove_token(token_file: Path) -> None:
         token_file.unlink()
 
 
-def get_shard_relative_path(file_key: str) -> str:
-    """Build the two-level relative storage shard for a file key.
-
-    Args:
-        file_key: Content-derived file identifier.
-
-    Returns:
-        The relative shard path, or an empty string when the key is too short.
-    """
-    if len(file_key) < 4:
-        return ''
-    return os.path.join(file_key[:2], file_key[2:4])
-
-
 def request_json(
     url: str,
     *,
@@ -151,7 +136,7 @@ def request_json(
         url, data=body, headers=headers or {}, method=method
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with OPENER.open(request, timeout=timeout) as response:
             raw = response.read()
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
@@ -235,127 +220,145 @@ class AuthenticatedClient:
         return request_json(url, headers=retry_headers, **kwargs)
 
 
-def authenticated_request_json(
-    auth: AuthenticatedClient | str, url: str, **kwargs: Any
-) -> dict[str, Any]:
-    """Make an authenticated request, preserving string-token helper compatibility."""
-    if isinstance(auth, AuthenticatedClient):
-        return auth.request_json(url, **kwargs)
-    headers = dict(kwargs.pop("headers", {}))
-    headers["Authorization"] = f"Bearer {auth}"
-    return request_json(url, headers=headers, **kwargs)
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Keep bearer credentials on their designated origin."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
 
 
-def upload_file(base_url: str, auth: AuthenticatedClient | str, path: Path) -> dict[str, Any]:
-    content = path.read_bytes()
-    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    boundary = "----skill2api-python-boundary"
-    parts = [
-        (
-            f"--{boundary}\r\n"
-            'Content-Disposition: form-data; name="temporary"\r\n\r\n'
-            "true\r\n"
-        ).encode(),
-        (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="{path.name}"\r\n'
-            f"Content-Type: {mime}\r\n\r\n"
-        ).encode(),
-        content,
-        f"\r\n--{boundary}--\r\n".encode(),
-    ]
-    return authenticated_request_json(
-        auth,
-        f"{base_url}/api/file/run/",
-        method="POST",
-        headers={
+OPENER = urllib.request.build_opener(NoRedirect())
+
+
+class DirectTask:
+    """Use Myna only for task allocation and renewal."""
+
+    def __init__(self, auth: AuthenticatedClient, *, request_id: str = "", **metadata: Any):
+        self.auth = auth
+        self.request_id = request_id
+        self.node_id = ""
+        self.last_event = 0
+        self.authorize(metadata)
+
+    def authorize(self, metadata: dict[str, Any] | None = None) -> None:
+        """Renew only on the assigned machine."""
+        action = "refresh" if self.request_id else "allocate"
+        grant = self.auth.request_json(
+            f"{self.auth.base_url}/api/skill2api/{action}/",
+            method="POST", headers={"Content-Type": "application/json"},
+            body=json.dumps({"request_id": self.request_id} if self.request_id else metadata).encode(),
+        )
+        url = urllib.parse.urlsplit(grant["endpoint"])
+        if url.scheme != "https" or not url.hostname or url.username or url.path or url.query or url.fragment:
+            raise RuntimeError("Expected an HTTPS worker origin")
+        if self.request_id and self.request_id != grant["request_id"]:
+            raise RuntimeError("Unexpected task identity")
+        if self.node_id and self.node_id != grant["node_id"]:
+            raise RuntimeError("Unexpected node reassignment")
+        self.request_id = grant["request_id"]
+        self.node_id = grant["node_id"]
+        self.endpoint = grant["endpoint"]
+        self.token = grant["access_token"]
+        self.expires = time.monotonic() + grant["expires_in"] - 30
+
+    def open(self, suffix: str, *, create: bool = False, body: Any = None,
+             headers: dict[str, str] | None = None, timeout: int = 300) -> Any:
+        """Send only the scoped bearer credential to the worker."""
+        if time.monotonic() >= self.expires:
+            self.authorize()
+        url = self.endpoint + "/v1/tasks"
+        if not create:
+            url += "/" + self.request_id + suffix
+        for attempt in range(2):
+            req = urllib.request.Request(
+                url, data=body() if callable(body) else body,
+                headers={**(headers or {}), "Authorization": "Bearer " + self.token},
+            )
+            try:
+                return OPENER.open(req, timeout=timeout)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 401 or attempt:
+                    raise HTTPError(exc.code, url, exc.read(4096).decode(errors="replace")) from exc
+                exc.close()
+                self.authorize()
+        raise RuntimeError("Task authorization failed")
+
+    def api(self, suffix: str = "", *, create: bool = False, **body: Any) -> Any:
+        """Decode the native HTTP data envelope."""
+        payload = json.dumps(body).encode() if body or create or suffix in ("/start", "/terminate") else None
+        with self.open(suffix, create=create, body=payload, headers={"Content-Type": "application/json"}) as r:
+            return json.load(r)["data"]
+
+    def upload(self, path: Path, name: str) -> None:
+        """Stream a local file into this task's inputs directory."""
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]+", name):
+            raise ValueError("Invalid upload name")
+        boundary = os.urandom(16).hex()
+        prefix = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+                  'Content-Type: application/octet-stream\r\n\r\n').encode()
+        end = f"\r\n--{boundary}--\r\n".encode()
+
+        def chunks() -> Any:
+            yield prefix
+            with path.open("rb") as source:
+                while chunk := source.read(1024 * 1024):
+                    yield chunk
+            yield end
+
+        with self.open("/files", body=chunks, headers={
             "Content-Type": f"multipart/form-data; boundary={boundary}",
-        },
-        body=b"".join(parts),
-        timeout=180,
-    )
+            "Content-Length": str(len(prefix) + path.stat().st_size + len(end)),
+        }) as response:
+            json.load(response)
 
+    def wait(self, timeout: int, retry: int) -> dict[str, Any]:
+        """Replay public events after a disconnect and handle pending input."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                state = self.api()
+                if state["status"] == "waiting_for_input":
+                    answer = choose_answer(state.get("question"), state.get("options"))
+                    self.api("/resume", answer=answer)
+                    continue
+                if state["status"] not in ("queued", "running"):
+                    return state
+                with self.open("/events", headers={"Last-Event-ID": str(self.last_event)}, timeout=35) as stream:
+                    for line in stream:
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("Task timed out")
+                        if not line.startswith(b"data: "):
+                            continue
+                        event = json.loads(line[6:])
+                        self.last_event = event["id"]
+                        print(event["type"], event["data"], flush=True)
+                        if event["type"] in ("succeeded", "failed", "terminated", "interrupted", "waiting_for_input"):
+                            break
+            except (OSError, http.client.IncompleteRead):
+                time.sleep(retry)
+        raise RuntimeError("Task timed out")
 
-def temporary_download_url(
-    base_url: str,
-    auth: AuthenticatedClient | str,
-    request_id: str,
-    path: str,
-    *,
-    poll_seconds: int = 5,
-    poll_timeout: int = 1800,
-) -> str:
-    """Queue and await a worker-uploaded temporary download URL.
-
-    Args:
-        base_url: Myna HTTP API origin.
-        token: OAuth access token for the owning Skill2API request.
-        request_id: Generated Skill2API request identifier.
-        path: Worker-approved relative output path.
-        poll_seconds: Delay between delivery status requests.
-        poll_timeout: Maximum time to wait for delivery completion.
-
-    Returns:
-        Relative temporary upload URL returned by the Skill2API file endpoint.
-
-    Raises:
-        RuntimeError: If the worker response has no safe temporary upload URL.
-    """
-    submitted = authenticated_request_json(
-        auth,
-        f"{base_url}/api/skill2api/file/",
-        method="POST",
-        headers={"Content-Type": "application/json"},
-        body=json.dumps({"request_id": request_id, "file_path": path}).encode(),
-    )
-    delivery_id = submitted.get("delivery_id")
-    if not isinstance(delivery_id, str) or not delivery_id:
-        raise RuntimeError(f"Invalid temporary delivery submission for {path}")
-
-    deadline = time.monotonic() + poll_timeout
-    while True:
-        query = urllib.parse.urlencode(
-            {"request_id": request_id, "delivery_id": delivery_id}
-        )
-        payload = authenticated_request_json(
-            auth,
-            f"{base_url}/api/skill2api/file/delivery/?{query}",
-        )
-        state = payload.get("status")
-        if state == "failed":
-            error = payload.get("error")
-            detail = error if isinstance(error, str) and error else "unknown error"
-            raise RuntimeError(f"Temporary delivery failed for {path}: {detail}")
-        if state == "succeeded":
-            break
-        if state not in {"queued", "running"}:
-            raise RuntimeError(f"Invalid temporary delivery status for {path}: {state!r}")
-        if time.monotonic() >= deadline:
-            raise RuntimeError(f"Temporary delivery timed out for {path}")
-        time.sleep(poll_seconds)
-
-    url = payload.get("url")
-    parsed = urllib.parse.urlsplit(url if isinstance(url, str) else "")
-    if parsed.scheme or parsed.netloc or not parsed.path.startswith("/upload/"):
-        raise RuntimeError(f"Invalid temporary download URL for {path}")
-    return url
-
-
-def download_file(base_url: str, url: str, output: Path) -> None:
-    """Download one temporary upload URL to a local output path.
-
-    Args:
-        base_url: Myna HTTP API origin.
-        url: Relative temporary upload URL.
-        output: Local destination path.
-    """
-    request = urllib.request.Request(urllib.parse.urljoin(f"{base_url}/", url))
-    try:
-        with urllib.request.urlopen(request, timeout=180) as response:
-            output.write_bytes(response.read())
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Download failed for {output}: HTTP {exc.code}: {detail}") from exc
+    def download_video(self, output: Path) -> None:
+        """Download a result directly, excluding input and scratch files."""
+        videos = [f for f in self.api("/files") if f["path"].lower().endswith(".mp4")
+                  and not f["path"].startswith(("inputs/", "work/"))]
+        if not videos:
+            raise RuntimeError("Worker reported no MP4 result")
+        video = max(videos, key=lambda f: (f["path"].startswith("outputs/"), f["modified_at"]))
+        name = Path(video["path"]).name
+        output.mkdir(parents=True, exist_ok=True)
+        destination = output / name
+        with self.open("/files/" + urllib.parse.quote(video["path"])) as src:
+            with tempfile.NamedTemporaryFile(dir=output, delete=False) as temp:
+                try:
+                    shutil.copyfileobj(src, temp)
+                    if temp.tell() != video["size"]:
+                        raise RuntimeError("Incomplete download")
+                except BaseException:
+                    Path(temp.name).unlink(missing_ok=True)
+                    raise
+            os.replace(temp.name, destination)
+        print(destination)
 
 
 def choose_answer(question: Any, options: Any) -> str:
@@ -387,89 +390,6 @@ def choose_answer(question: Any, options: Any) -> str:
         print("An answer is required.", file=sys.stderr)
 
 
-def resume_request(
-    base_url: str,
-    auth: AuthenticatedClient | str,
-    request_id: str,
-    *,
-    answer: str | None = None,
-    instruction: str | None = None,
-) -> dict[str, Any]:
-    """Resume one existing request with either an answer or an instruction."""
-    if bool(answer) == bool(instruction):
-        raise ValueError("provide exactly one of answer or instruction")
-    payload: dict[str, str] = {"request_id": request_id}
-    if answer:
-        payload["answer"] = answer
-    else:
-        payload["instruction"] = instruction or ""
-    return authenticated_request_json(
-        auth,
-        f"{base_url}/api/skill2api/resume/",
-        method="POST",
-        headers={"Content-Type": "application/json"},
-        body=json.dumps(payload).encode(),
-    )
-
-
-def terminate_request(base_url: str, auth: AuthenticatedClient | str, request_id: str) -> dict[str, Any]:
-    """Terminate one existing Skill2API request."""
-    return authenticated_request_json(
-        auth,
-        f"{base_url}/api/skill2api/terminate/",
-        method="POST",
-        headers={"Content-Type": "application/json"},
-        body=json.dumps({"request_id": request_id}).encode(),
-    )
-
-
-def get_status(base_url: str, auth: AuthenticatedClient | str, request_id: str) -> dict[str, Any]:
-    """Fetch the public status for one Skill2API request."""
-    query = urllib.parse.urlencode({"request_id": request_id})
-    return authenticated_request_json(
-        auth,
-        f"{base_url}/api/skill2api/status/?{query}",
-    )
-
-
-def answer_pending_request(
-    base_url: str,
-    auth: AuthenticatedClient | str,
-    request_id: str,
-    status: dict[str, Any],
-) -> None:
-    """Interactively answer one pending Skill2API clarification."""
-    answer = choose_answer(status.get("question"), status.get("options"))
-    resumed = resume_request(base_url, auth, request_id, answer=answer)
-    print(f"resume status={resumed.get('status')}")
-
-
-def poll_until_terminal(
-    base_url: str,
-    auth: AuthenticatedClient | str,
-    request_id: str,
-    *,
-    poll_seconds: int,
-    poll_timeout: int,
-) -> dict[str, Any]:
-    """Poll a request, interactively resuming each pending clarification."""
-    deadline = time.monotonic() + poll_timeout
-    terminal = {"succeeded", "failed", "terminated"}
-    while True:
-        status = get_status(base_url, auth, request_id)
-        state = status.get("status")
-        print(f"status={state}")
-        if state == "waiting_for_input":
-            answer_pending_request(base_url, auth, request_id, status)
-            time.sleep(poll_seconds)
-            continue
-        if state in terminal:
-            return status
-        if time.monotonic() >= deadline:
-            raise RuntimeError("Skill2API polling timed out")
-        time.sleep(poll_seconds)
-
-
 def parse_arguments() -> argparse.Namespace:
     """Parse and validate the local media and execution options."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -477,6 +397,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("image", nargs="?", type=Path)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--client-id", default=DEFAULT_CLIENT_ID)
+    parser.add_argument("--token-id", type=int)
     parser.add_argument("--model", default="qwen3.8-flash")
     parser.add_argument("--output", type=Path, default=Path("skill2api-result"))
     parser.add_argument("--token-file", type=Path, default=DEFAULT_TOKEN_FILE)
@@ -538,8 +459,6 @@ def parse_arguments() -> argparse.Namespace:
         if args.video or args.image:
             parser.error("video and image are only valid when creating a new request")
     elif args.request_id:
-        if not args.answer and not args.append_prompt and not args.terminate:
-            parser.error("--request-id requires --answer, --append-prompt, or --terminate")
         if args.video or args.image:
             parser.error("video and image are only valid when creating a new request")
     else:
@@ -613,26 +532,6 @@ def authorize_device(base_url: str, client_id: str) -> OAuthToken:
     )
 
 
-def uploaded_file_url(base_url: str, upload: dict[str, Any]) -> str:
-    """Turn a temporary upload response into its public provider URL."""
-    file = upload["file"]
-    file_key = str(file["file_key"])
-    file_ext = str(file["file_ext"])
-    shard = get_shard_relative_path(file_key)
-    return f"{base_url}/upload/{shard}/{file_key}.{file_ext}"
-
-
-def upload_source_media(base_url: str, auth: AuthenticatedClient | str, image: Path, video: Path) -> tuple[str, str]:
-    """Upload image and video sources, returning their temporary provider URLs."""
-    image_upload = upload_file(base_url, auth, image)
-    video_upload = upload_file(base_url, auth, video)
-    image_url = uploaded_file_url(base_url, image_upload)
-    video_url = uploaded_file_url(base_url, video_upload)
-    print(f"Uploaded temporary image id={image_upload['file'].get('id')} {image_url}")
-    print(f"Uploaded temporary video id={video_upload['file'].get('id')} {video_url}")
-    return image_url, video_url
-
-
 def build_hypit_prompt(video_url: str, image_url: str) -> str:
     """Build the requested Hypit clone instruction from uploaded source URLs."""
     return f"""
@@ -645,92 +544,6 @@ $hypit 克隆视频 {video_url} 替换商品为 {image_url} 替换人物为 公�
 预算 2 美金
 
 """
-
-
-def submit_generation(base_url: str, auth: AuthenticatedClient | str, prompt: str, model: str) -> str:
-    """Create the Hypit Skill2API request and return its server-generated ID."""
-    generated = authenticated_request_json(
-        auth,
-        f"{base_url}/api/skill2api/generate/",
-        method="POST",
-        headers={"Content-Type": "application/json"},
-        body=json.dumps({"prompt": prompt, "skill_name": "hypit", "model": model}).encode(),
-    )
-    request_id = str(generated["request_id"])
-    print(f"Submitted request_id={request_id}, model={model}")
-    return request_id
-
-
-def final_mp4_from_status(status: dict[str, Any]) -> str | None:
-    """Return the final task MP4 linked from status logs, with a files fallback.
-
-    Codex can write its terminal response to either stderr or stdout. A link is
-    accepted only when it names an MP4 listed in the worker's task-local files.
-    """
-    files = status.get("files") or []
-    available = {path for path in files if isinstance(path, str)}
-
-    for stream_name in ("stderr", "stdout"):
-        stream = status.get(stream_name)
-        if not isinstance(stream, str):
-            continue
-        matches = list(MARKDOWN_LINK_RE.finditer(stream))
-        for match in reversed(matches):
-            target = urllib.parse.unquote(match.group(1).strip())
-            parsed = urllib.parse.urlsplit(target)
-            if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
-                continue
-            path = parsed.path
-            if path.startswith("/workspace/"):
-                path = path.removeprefix("/workspace/")
-            elif path.startswith("/"):
-                continue
-            path = posixpath.normpath(path)
-            if path in {".", ".."} or path.startswith("../"):
-                continue
-            if path.lower().endswith(".mp4") and path in available:
-                return path
-
-    return next(
-        (
-            relative_path
-            for relative_path in reversed(files)
-            if isinstance(relative_path, str) and relative_path.lower().endswith(".mp4")
-        ),
-        None,
-    )
-
-
-def download_results(
-    base_url: str,
-    auth: AuthenticatedClient | str,
-    request_id: str,
-    status: dict[str, Any],
-    output: Path,
-    *,
-    poll_seconds: int,
-    poll_timeout: int,
-) -> None:
-    """Download the final MP4 reported by the successful status response."""
-    output.mkdir(parents=True, exist_ok=True)
-    final_mp4 = final_mp4_from_status(status)
-    if final_mp4 is None:
-        raise RuntimeError("Skill2API succeeded but status reported no MP4 result")
-
-    print(final_mp4)
-    destination = output / final_mp4
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    url = temporary_download_url(
-        base_url,
-        auth,
-        request_id,
-        final_mp4,
-        poll_seconds=poll_seconds,
-        poll_timeout=poll_timeout,
-    )
-    print(url)
-    download_file(base_url, url, destination)
-    print(f"Succeeded; downloaded final MP4 to {destination}")
 
 
 def revoke_token(base_url: str, revoke_endpoint: str | None, client_id: str, token: str) -> None:
@@ -783,66 +596,29 @@ def main() -> int:
         args.client_id,
         load_token(args.token_file, base_url=base_url, client_id=args.client_id),
     )
-    if args.download_video:
-        request_id = args.download_video
-        status = get_status(base_url, auth, request_id)
-        if status.get("status") != "succeeded":
-            raise RuntimeError(
-                "Skill2API request is not ready to download: "
-                f"{status.get('error', status.get('status'))}"
-            )
-        download_results(
-            base_url,
-            auth,
-            request_id,
-            status,
-            args.output,
-            poll_seconds=args.poll_seconds,
-            poll_timeout=args.poll_timeout,
-        )
-        return 0
-    if args.request_id:
-        request_id = args.request_id
+    if args.download_video or args.request_id:
+        task = DirectTask(auth, request_id=args.download_video or args.request_id)
         if args.terminate:
-            terminated = terminate_request(base_url, auth, request_id)
-            print(f"terminate status={terminated.get('status')}")
+            print(task.api("/terminate")["status"])
             return 0
-        resumed = resume_request(
-            base_url,
-            auth,
-            request_id,
-            answer=args.answer,
-            instruction=args.append_prompt,
-        )
-        if resumed.get("status") != "running":
-            raise RuntimeError(
-                f"Skill2API resume failed: {resumed.get('error', resumed.get('status'))}"
-            )
-        print(f"Resumed request_id={request_id}")
+        if args.answer:
+            task.api("/resume", answer=args.answer)
+        elif args.append_prompt:
+            task.api("/messages", instruction=args.append_prompt)
     else:
-        image_url, video_url = upload_source_media(base_url, auth, args.image, args.video)
-        prompt = build_hypit_prompt(video_url, image_url)
-        print(prompt)
-        request_id = submit_generation(base_url, auth, prompt, args.model)
-    status = poll_until_terminal(
-        base_url,
-        auth,
-        request_id,
-        poll_seconds=args.poll_seconds,
-        poll_timeout=args.poll_timeout,
-    )
-
-    if status.get("status") != "succeeded":
-        raise RuntimeError(f"Skill2API failed: {status.get('error', 'unknown error')}")
-    download_results(
-        base_url,
-        auth,
-        request_id,
-        status,
-        args.output,
-        poll_seconds=args.poll_seconds,
-        poll_timeout=args.poll_timeout,
-    )
+        task = DirectTask(auth, skill_name="hypit", model=args.model, token_id=args.token_id)
+        print(f"request_id={task.request_id}, node_id={task.node_id}", flush=True)
+        video = "video" + args.video.suffix
+        image = "image" + args.image.suffix
+        task.api(create=True, request_id=task.request_id, skill_name="hypit", model=args.model,
+                 prompt=build_hypit_prompt("inputs/" + video, "inputs/" + image), auto_start=False)
+        task.upload(args.video, video)
+        task.upload(args.image, image)
+        task.api("/start")
+    status = task.api() if args.download_video else task.wait(args.poll_timeout, args.poll_seconds)
+    if status["status"] != "succeeded":
+        raise RuntimeError(f"Skill2API {status['status']}: {status.get('error', '')}")
+    task.download_video(args.output)
     return 0
 
 

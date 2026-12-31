@@ -52,7 +52,7 @@ func (s *service) submit(req generateRequest, httpTask, auto bool, files []remot
 	if err != nil {
 		return v, err
 	}
-	v = taskStatus{RequestID: req.RequestID, Status: "queued", CreatedAt: nowUTC(), SkillName: req.SkillName, Model: req.Model, OutputDir: req.OutputDir, HTTP: httpTask}
+	v = taskStatus{Owner: req.owner, RequestID: req.RequestID, Status: "queued", CreatedAt: nowUTC(), SkillName: req.SkillName, Model: req.Model, OutputDir: req.OutputDir, HTTP: httpTask}
 	if httpTask {
 		v.Prompt = req.Prompt
 		v.Status = "created"

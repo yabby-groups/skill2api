@@ -58,6 +58,10 @@ func runTurns(st *statusStore, m *taskManager, c config, v taskStatus, req gener
 			return
 		}
 	}
+	var authErr error
+	if v.Owner != 0 {
+		req.Environment, authErr = c.control.environment(ctx, v)
+	}
 	for {
 		result := v
 		result.Messages = append([]taskMessage(nil), v.Messages...)
@@ -80,7 +84,14 @@ func runTurns(st *statusStore, m *taskManager, c config, v taskStatus, req gener
 		}
 		c.stream = newStream(st, v, c)
 		log.Printf("event=skill2api_state request_id=%s status=running", id)
-		runTurn(ctx, st, c, &result, req, resume)
+		if authErr != nil {
+			result.Status, result.Error, result.FinishedAt = "failed", authErr.Error(), nowUTC()
+		} else {
+			if v.Owner != 0 && resume != nil {
+				resume.Environment = req.Environment
+			}
+			runTurn(ctx, st, c, &result, req, resume)
+		}
 		st.mu.Lock()
 		cur, err := st.readUnlocked(id)
 		if err != nil || cur.Status != "running" || cur.StartedAt != v.StartedAt {

@@ -46,6 +46,7 @@ trust_level = "trusted"
 )
 
 type generateRequest struct {
+	owner       int64
 	createdAt   string
 	RequestID   string            `json:"request_id"`
 	SkillName   string            `json:"skill_name"`
@@ -119,6 +120,7 @@ type cleanupResponse struct {
 }
 
 type taskStatus struct {
+	Owner         int64         `json:"owner,omitempty"`
 	HTTP          bool          `json:"http,omitempty"`
 	Prompt        string        `json:"prompt,omitempty"`
 	Messages      []taskMessage `json:"messages,omitempty"`
@@ -188,6 +190,7 @@ func statusWithLogOutput(v taskStatus, limit int) (statusResponse, error) {
 }
 
 type config struct {
+	control                *controlPlane
 	Mode, HTTPAddr, APIKey string
 	FetchOrigins           map[string]bool
 	Retention              time.Duration

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -81,11 +82,15 @@ func (s *service) routes() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
+		var grant *taskGrant
 		if s.c.APIKey != "" {
 			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.c.APIKey)) != 1 {
-				w.Header().Set("WWW-Authenticate", "Bearer")
-				problem(w, 401, "authentication required")
-				return
+				grant = s.c.control.verify(r.Header.Get("Authorization"))
+				if grant == nil {
+					w.Header().Set("WWW-Authenticate", "Bearer")
+					problem(w, 401, "authentication required")
+					return
+				}
 			}
 		} else {
 			host, _, _ := net.SplitHostPort(r.RemoteAddr)
@@ -94,26 +99,28 @@ func (s *service) routes() http.Handler {
 				return
 			}
 		}
+		if grant != nil && !(r.Method == "POST" && r.URL.Path == "/v1/tasks") {
+			rest, ok := strings.CutPrefix(r.URL.Path, "/v1/tasks/")
+			id, _, _ := strings.Cut(rest, "/")
+			if !ok || id != grant.ID {
+				problem(w, 403, "task access denied")
+				return
+			}
+		}
 		switch r.Method + " " + r.URL.Path {
 		case "GET /health":
 			respond(w, 200, fields{"status": "ok"})
 			return
 		case "GET /v1/skills":
-			list, err := os.ReadDir(s.c.SkillsDir)
+			names, err := s.availableSkills()
 			if err != nil {
 				problem(w, 500, "skills unavailable")
 				return
 			}
-			names := []string{}
-			for _, d := range list {
-				if _, err := skillDir(s.c, d.Name()); err == nil {
-					names = append(names, d.Name())
-				}
-			}
 			respond(w, 200, names)
 			return
 		case "POST /v1/tasks":
-			s.createHTTP(w, r)
+			s.createHTTP(w, r, grant)
 			return
 		case "GET /v1/tasks":
 			entries, err := os.ReadDir(s.store.root)
@@ -143,6 +150,10 @@ func (s *service) routes() http.Handler {
 			serviceError(w, err)
 			return
 		}
+		if grant != nil && (v.Owner != grant.UID || v.SkillName != grant.Skill || v.Model != grant.Model) {
+			problem(w, 403, "task access denied")
+			return
+		}
 		if name, ok := strings.CutPrefix(action, "files/"); ok && name != "" && (r.Method == "GET" || r.Method == "HEAD") {
 			s.files(w, r, v, name)
 			return
@@ -152,6 +163,11 @@ func (s *service) routes() http.Handler {
 			respond(w, 200, view(v))
 			return
 		case "GET events", "GET logs":
+			if grant != nil && action == "events" {
+				ctx, cancel := context.WithDeadline(r.Context(), grant.ExpiresAt.Time)
+				defer cancel()
+				r = r.WithContext(ctx)
+			}
 			s.history(w, r, v, action == "events")
 			return
 		case "POST files":
@@ -228,7 +244,7 @@ func (s *service) routes() http.Handler {
 	})
 }
 
-func (s *service) createHTTP(w http.ResponseWriter, r *http.Request) {
+func (s *service) createHTTP(w http.ResponseWriter, r *http.Request, grant *taskGrant) {
 	var input struct {
 		ID     string       `json:"request_id"`
 		Skill  string       `json:"skill_name"`
@@ -244,7 +260,15 @@ func (s *service) createHTTP(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "invalid files")
 		return
 	}
-	v, err := s.submit(generateRequest{RequestID: input.ID, SkillName: input.Skill, Prompt: input.Prompt, Model: input.Model}, true, input.Auto, input.Files)
+	var owner int64
+	if grant != nil {
+		if grant.ID != input.ID || grant.Skill != input.Skill || grant.Model != input.Model {
+			problem(w, 403, "task access denied")
+			return
+		}
+		owner = grant.UID
+	}
+	v, err := s.submit(generateRequest{owner: owner, RequestID: input.ID, SkillName: input.Skill, Prompt: input.Prompt, Model: input.Model}, true, input.Auto, input.Files)
 	if err != nil {
 		serviceError(w, err)
 		return

@@ -14,7 +14,11 @@ import (
 )
 
 func newConfig() (config, error) {
-	runMode := firstEnvDefault("SKILL2API_MODE", "periodic")
+	defaultMode := "periodic"
+	if os.Getenv("SKILL2API_MYNA_URL") != "" {
+		defaultMode = "http"
+	}
+	runMode := firstEnvDefault("SKILL2API_MODE", defaultMode)
 	if runMode != "http" && runMode != "periodic" && runMode != "both" {
 		return config{}, errors.New("invalid SKILL2API_MODE")
 	}
@@ -121,7 +125,11 @@ func newConfig() (config, error) {
 	if runMode != "http" && (err != nil || uploadURL.Scheme == "" || uploadURL.Host == "") {
 		return config{}, errors.New("SKILL2API_UPLOAD_BASE_URL must be an absolute URL")
 	}
-	return config{Mode: runMode,
+	control, err := newControlPlane(runMode, nodeID, key)
+	if err != nil {
+		return config{}, err
+	}
+	return config{Mode: runMode, control: control,
 		HTTPAddr:     httpAddr,
 		APIKey:       key,
 		FetchOrigins: origins,

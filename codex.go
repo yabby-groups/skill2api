@@ -296,6 +296,10 @@ func codexHomeDir(c config, requestID string) string {
 }
 
 func prepareDockerCodexHome(home, baseURL string) error {
+	return prepareProviderHome(home, baseURL, true)
+}
+
+func prepareProviderHome(home, baseURL string, docker bool) error {
 	configDir := filepath.Join(home, ".codex")
 	if err := os.MkdirAll(configDir, 0700); err != nil {
 		return fmt.Errorf("create Codex config directory: %w", err)
@@ -306,6 +310,10 @@ func prepareDockerCodexHome(home, baseURL string) error {
 		return fmt.Errorf("encode provider URL: %w", err)
 	}
 	providerConfig := strings.Replace(dockerCodexConfig, `base_url = "https://api.huabot.com/v1"`, "base_url = "+string(quotedURL), 1)
+	if !docker {
+		providerConfig = strings.Replace(providerConfig, "danger-full-access", "workspace-write", 1)
+		providerConfig, _, _ = strings.Cut(providerConfig, "[projects.")
+	}
 	if err := os.WriteFile(configPath, []byte(providerConfig), 0600); err != nil {
 		return fmt.Errorf("write Codex config: %w", err)
 	}
@@ -369,6 +377,13 @@ func newCodexCommandSkills(ctx context.Context, c config, requestID, outputDir s
 			nativeEnvironment[key] = value
 		}
 		nativeEnvironment["HOME"] = home
+		if c.control != nil && directID.MatchString(requestID) {
+			// Shared CLI login state must never override the task owner's provider.
+			nativeEnvironment["CODEX_HOME"] = filepath.Join(home, ".codex")
+			if err := prepareProviderHome(home, environment["OPENAI_BASE_URL"], false); err != nil {
+				return nil, c.CodexBin, err
+			}
+		}
 		cmd.Env = codexEnvironment(os.Environ(), nativeEnvironment, c.CodexNoProxy)
 		return cmd, c.CodexBin, nil
 	}
@@ -446,7 +461,7 @@ func codexEnvironment(environ []string, overrides map[string]string, noProxy boo
 	var merged []string
 	for _, pair := range environ {
 		k, _, _ := strings.Cut(pair, "=")
-		if k != "SKILL2API_HTTP_API_KEY" && k != "CODEX_THREAD_ID" && k != "CODEX_SESSION_ID" {
+		if k != "SKILL2API_HTTP_API_KEY" && k != "SKILL2API_NODE_SECRET" && k != "SKILL2API_NODES" && k != "CODEX_THREAD_ID" && k != "CODEX_SESSION_ID" {
 			merged = append(merged, pair)
 		}
 	}
