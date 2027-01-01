@@ -46,6 +46,7 @@ Wait for transfers to finish before starting the task.
 
 ## Interactive protocol
 
+The worker includes the clarification protocol in both initial and resumed prompts.
 To request input, end the response with these two lines. The first line must
 match exactly. The second is JSON with a question and optional choices.
 

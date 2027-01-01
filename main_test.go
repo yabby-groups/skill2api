@@ -590,7 +590,7 @@ func TestCodexPromptSkillsPreservesContentAndAddsDockerResourceMap(t *testing.T)
 	prompt := "Make the deliverable."
 	skills := [][]byte{[]byte("first skill"), []byte("second skill")}
 	got := codexPromptSkills(prompt, skills, []string{"hypit", "imagegen"}, true)
-	want := prompt + "\n\nfirst skill\n\nsecond skill\n\nSelected skill packages are mounted read-only. Resolve package-relative resources using:\n- hypit: /skill2api/skills/hypit\n- imagegen: /skill2api/skills/imagegen\n\nWrite all task materials and final deliverables under /workspace (the current working directory). Do not treat status.json as an artifact destination."
+	want := prompt + "\n\nfirst skill\n\nsecond skill\n\nSelected skill packages are mounted read-only. Resolve package-relative resources using:\n- hypit: /skill2api/skills/hypit\n- imagegen: /skill2api/skills/imagegen\n\nWrite all task materials and final deliverables under /workspace (the current working directory). Do not treat status.json as an artifact destination.\n\n" + clarificationInstruction
 	if got != want {
 		t.Fatalf("multi-skill Docker prompt = %q, want %q", got, want)
 	}
@@ -598,7 +598,7 @@ func TestCodexPromptSkillsPreservesContentAndAddsDockerResourceMap(t *testing.T)
 
 func TestCodexPromptSkillsAddsNativeWorkspaceInstruction(t *testing.T) {
 	got := codexPromptSkills("Make the deliverable.", [][]byte{[]byte("skill")}, nil, false)
-	want := "Make the deliverable.\n\nskill\n\nWrite all task materials and final deliverables under the current working directory. Do not treat status.json as an artifact destination."
+	want := "Make the deliverable.\n\nskill\n\nWrite all task materials and final deliverables under the current working directory. Do not treat status.json as an artifact destination.\n\n" + clarificationInstruction
 	if got != want {
 		t.Fatalf("native skill prompt = %q, want %q", got, want)
 	}

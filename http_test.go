@@ -96,8 +96,9 @@ func TestHTTPStructuredTurns(t *testing.T) {
 	s := testService(t)
 	s.c.CodexBin = filepath.Join(s.store.root, "fake")
 	script := `#!/bin/sh
-cat >/dev/null
+prompt=$(cat)
 case "$*" in *--json*) ;; *) exit 9 ;; esac
+case "$prompt" in *SKILL2API_INPUT_REQUIRED*JSON*question*options*) ;; *) exit 10 ;; esac
 echo '{"type":"thread.started","thread_id":"private-thread"}'
 echo '{"type":"item.completed","item":{"type":"reasoning","text":"hidden reasoning"}}'
 echo '{"type":"item.completed","item":{"type":"command_execution","command":"private cmd"}}'

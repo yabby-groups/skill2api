@@ -108,6 +108,8 @@ func codexPrompt(prompt string, skill []byte) string {
 	return prompt + "\n\n" + string(skill)
 }
 
+const clarificationInstruction = "If you need user input to proceed, end your response with exactly two plain-text lines, without a code fence. The first line must be SKILL2API_INPUT_REQUIRED and the second must be a single-line JSON object with a nonempty question string and an optional options array of strings. Otherwise, do not emit this marker."
+
 func codexPromptSkills(prompt string, skills [][]byte, names []string, docker bool) string {
 	var out strings.Builder
 	out.WriteString(prompt)
@@ -128,6 +130,7 @@ func codexPromptSkills(prompt string, skills [][]byte, names []string, docker bo
 		out.WriteString("\n\n")
 	}
 	out.WriteString(workspaceFor("").artifactInstruction(docker))
+	out.WriteString("\n\n" + clarificationInstruction)
 	return out.String()
 }
 
@@ -150,7 +153,7 @@ func runCodexResume(ctx context.Context, c config, req taskStatus, answer, instr
 	if strings.TrimSpace(instruction) != "" {
 		prompt += fmt.Sprintf("\n\nAdditional user instruction: %s", instruction)
 	}
-	prompt += "\n\nIf another clarification is required, end your response with exactly two lines: SKILL2API_INPUT_REQUIRED and then a JSON object containing question and optional options."
+	prompt += "\n\n" + clarificationInstruction
 	prompt += "\n\n" + workspaceFor(req.OutputDir).artifactInstruction(c.CodexDocker)
 	var names []string
 	if c.CodexDocker {
